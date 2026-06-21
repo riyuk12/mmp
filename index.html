@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>MMP — 2D Skeletal Animation Editor</title>
+  <style>
+    /* ── Design tokens ───────────────────────────────────────────────────── */
+    :root {
+      --touch-target-min: 44px;          /* Apple HIG / Material 44pt minimum */
+      --touch-target-comfy: 48px;        /* a touch more breathing room */
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100vh;       /* legacy fallback */
+      height: 100dvh;      /* dynamic viewport — shrinks for soft keyboard */
+      overflow: hidden;
+      background: #1a1a1a;
+      color: #ddd;
+      font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+      font-size: 13px;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      /* Stop document-level pinch-zoom & rubber-band scrolling on iPad. */
+      touch-action: none;
+      overscroll-behavior: none;
+    }
+
+    /* Canvas surfaces never bubble touch events to the browser. */
+    #gl-canvas, #overlay-canvas, #compose-canvas, #compose-overlay {
+      touch-action: none;
+    }
+
+    #app {
+      display: grid;
+      grid-template-rows: var(--touch-target-min) 32px 1fr 180px;
+      grid-template-columns: 220px 1fr 260px;
+      grid-template-areas:
+        "toolbar  toolbar  toolbar"
+        "tipbar   tipbar   tipbar"
+        "left     canvas   right"
+        "left     timeline right";
+      width: 100vw;
+      height: 100vh;       /* legacy fallback */
+      height: 100dvh;      /* dynamic viewport */
+    }
+
+    /* When iOS soft keyboard is up, collapse the timeline row so the
+       inspector / focused input stays visible above the keyboard. */
+    body.keyboard-open #app {
+      grid-template-rows: var(--touch-target-min) 32px 1fr 0px;
+    }
+    body.keyboard-open #timeline { display: none; }
+
+    /* ── Toolbar (numbered workflow tabs) ────────────────────────────────── */
+    #toolbar {
+      grid-area: toolbar;
+      background: #1c1c1c;
+      border-bottom: 1px solid #2e2e2e;
+      display: flex;
+      align-items: stretch;
+    }
+
+    #tab-bar {
+      display: flex;
+      align-items: stretch;
+    }
+    .tab-btn {
+      position: relative;
+      padding: 0 18px 0 14px;
+      min-height: var(--touch-target-min);
+      min-width: var(--touch-target-min);
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: #777;
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 500;
+      letter-spacing: 0.2px;
+      transition: color 0.12s, border-color 0.12s, background 0.12s;
+      white-space: nowrap;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      touch-action: manipulation;       /* skip 300 ms tap delay */
+    }
+    .tab-btn:hover:not(:disabled) { color: #bbb; background: #232323; }
+    .tab-btn.active { color: #e0e0e0; border-bottom-color: #4a90d9; background: #232323; }
+    .tab-btn:disabled { color: #444; cursor: not-allowed; }
+    .tab-btn .step-num {
+      width: 18px; height: 18px;
+      background: #2a2a2a;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 600;
+      color: #777;
+    }
+    .tab-btn.active .step-num { background: #4a90d9; color: #fff; }
+    .tab-btn.attention .step-num { background: #e8a84a; color: #1a1a1a; animation: pulse 1.6s infinite; }
+    @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(232, 168, 74, 0.6); } 50% { box-shadow: 0 0 0 5px rgba(232, 168, 74, 0); } }
+
+    .tab-arrow {
+      align-self: center;
+      color: #333;
+      padding: 0 2px;
+      font-size: 12px;
+    }
+
+    #toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+      padding: 0 12px;
+    }
+    .header-btn {
+      position: relative;
+      padding: 6px 14px;
+      min-height: 32px;                 /* visual stays compact */
+      background: #262626;
+      border: 1px solid #353535;
+      border-radius: 5px;
+      color: #bbb;
+      cursor: pointer;
+      font-size: 12px;
+      transition: background 0.1s, border-color 0.1s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      touch-action: manipulation;
+    }
+    /* Inflate hit area to 44×44 with an invisible pseudo-element
+       (visual stays the compact desktop look). */
+    .header-btn::before {
+      content: '';
+      position: absolute;
+      inset: -6px;
+      min-width: var(--touch-target-min);
+      min-height: var(--touch-target-min);
+    }
+    .header-btn:hover { background: #303030; border-color: #4a4a4a; color: #e0e0e0; }
+    .header-btn.primary {
+      background: #1e4a2a;
+      border-color: #2f7a3a;
+      color: #b8e8b0;
+    }
+    .header-btn.primary:hover { background: #265a32; }
+    .header-btn.subtle { background: transparent; border-color: transparent; color: #666; }
+    .header-btn.subtle:hover { color: #aaa; background: #232323; }
+
+    /* ── Tip bar ─────────────────────────────────────────────────────────── */
+    #tipbar {
+      grid-area: tipbar;
+      background: #1a2530;
+      border-bottom: 1px solid #2e3e4e;
+      display: flex;
+      align-items: center;
+      padding: 0 14px;
+      gap: 10px;
+      font-size: 12px;
+      color: #9ec8e8;
+    }
+    #tipbar::before {
+      content: '💡';
+      font-size: 12px;
+      opacity: 0.7;
+    }
+    #tipbar.warning { background: #302418; border-bottom-color: #5a4023; color: #e8b97a; }
+    #tipbar.warning::before { content: '⚠'; }
+    #tipbar .tip-actions {
+      margin-left: auto;
+      display: flex;
+      gap: 6px;
+    }
+    .tip-btn {
+      position: relative;
+      padding: 3px 10px;
+      background: #2a3e4e;
+      border: 1px solid #3a5a72;
+      border-radius: 4px;
+      color: #c8e0f0;
+      cursor: pointer;
+      font-size: 11px;
+      transition: background 0.1s;
+      touch-action: manipulation;
+    }
+    .tip-btn:hover { background: #335068; }
+    .tip-btn::before {
+      content: '';
+      position: absolute;
+      inset: -10px -6px;                /* extends tappable area vertically */
+      min-height: 32px;
+    }
+
+    /* ── Left panel ─────────────────────────────────────────────────────── */
+    #left-panel {
+      grid-area: left;
+      background: #1a1a1a;
+      border-right: 1px solid #2e2e2e;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .panel-section { border-bottom: 1px solid #2e2e2e; display: flex; flex-direction: column; }
+    .panel-header {
+      padding: 6px 10px;
+      background: #1f1f1f;
+      font-size: 10px;
+      font-weight: 600;
+      color: #888;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .panel-header .count { color: #555; font-weight: 400; font-size: 10px; }
+    .panel-header button {
+      position: relative;
+      background: none;
+      border: none;
+      color: #555;
+      cursor: pointer;
+      font-size: 15px;
+      line-height: 1;
+      padding: 0 2px;
+      transition: color 0.1s;
+      touch-action: manipulation;
+    }
+    /* Pull a 32×32 invisible hit area around tiny header icons. */
+    .panel-header button::before {
+      content: '';
+      position: absolute;
+      inset: -12px;
+      min-width: 32px;
+      min-height: 32px;
+    }
+    .panel-header button:hover { color: #7ab3e8; }
+    .panel-header button.danger:hover { color: #e84a4a; }
+
+    .panel-list { overflow-y: auto; }
+    .panel-item {
+      padding: 5px 10px;
+      min-height: var(--touch-target-min);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      border-bottom: 1px solid #232323;
+      font-size: 12px;
+      color: #aaa;
+      touch-action: manipulation;
+    }
+    .panel-item:hover { background: #252525; color: #ddd; }
+    .panel-item.selected { background: #1a2e45; color: #7ab3e8; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #4a90d9; flex-shrink: 0; }
+    .bone-dot { background: #e8a84a; }
+    .anim-dot { background: #4ae880; }
+
+    .empty-hint {
+      padding: 8px 10px;
+      font-size: 11px;
+      color: #555;
+      font-style: italic;
+    }
+
+    /* ── Canvas ─────────────────────────────────────────────────────────── */
+    #canvas-wrap {
+      grid-area: canvas;
+      position: relative;
+      overflow: hidden;
+      background: #141414;
+    }
+    #gl-canvas, #overlay-canvas {
+      position: absolute;
+      top: 0; left: 0;
+      display: block;
+    }
+    #gl-canvas { cursor: crosshair; }
+    #overlay-canvas { pointer-events: none; }
+    #compose-canvas, #compose-overlay {
+      position: absolute; top: 0; left: 0; display: none;
+    }
+    #compose-canvas { background: #141414; cursor: default; }
+    #compose-overlay { pointer-events: none; }
+
+    /* Onboarding overlay */
+    #onboarding {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 18px;
+      background: radial-gradient(ellipse at center, #1a1a1a 0%, #141414 100%);
+      pointer-events: auto;
+      z-index: 5;
+    }
+    #onboarding.hidden { display: none; }
+    #onboarding.dragover { background: radial-gradient(ellipse at center, #1a3e5a 0%, #142e44 100%); }
+    .onboard-icon {
+      font-size: 64px;
+      opacity: 0.4;
+    }
+    .onboard-title {
+      font-size: 20px;
+      font-weight: 600;
+      color: #ccc;
+      letter-spacing: 0.2px;
+    }
+    .onboard-sub {
+      font-size: 13px;
+      color: #777;
+      max-width: 420px;
+      text-align: center;
+      line-height: 1.6;
+    }
+    .onboard-cta {
+      display: flex;
+      gap: 10px;
+      margin-top: 6px;
+    }
+    .onboard-btn {
+      padding: 10px 22px;
+      min-height: var(--touch-target-min);
+      background: #1e4a2a;
+      border: 1px solid #2f7a3a;
+      border-radius: 6px;
+      color: #b8e8b0;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.1s;
+      touch-action: manipulation;
+    }
+    .onboard-btn:hover { background: #265a32; }
+    .onboard-btn.secondary {
+      background: #262626;
+      border-color: #3a3a3a;
+      color: #aaa;
+    }
+    .onboard-btn.secondary:hover { background: #303030; color: #ddd; }
+
+    /* Floating action chips per mode */
+    #action-chips {
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 6px;
+      background: rgba(20, 20, 20, 0.85);
+      border: 1px solid #2e2e2e;
+      border-radius: 22px;
+      padding: 4px;
+      z-index: 4;
+      backdrop-filter: blur(6px);
+    }
+    .chip {
+      position: relative;
+      padding: 5px 12px;
+      min-height: 32px;                 /* visual ~32, hit halo expands below */
+      background: transparent;
+      border: none;
+      border-radius: 18px;
+      color: #999;
+      cursor: pointer;
+      font-size: 12px;
+      transition: background 0.1s, color 0.1s;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      touch-action: manipulation;
+    }
+    .chip::before {
+      content: '';
+      position: absolute;
+      inset: -6px -2px;
+      min-height: var(--touch-target-min);
+    }
+    .chip:hover { background: #2a2a2a; color: #ddd; }
+    .chip.active { background: #1e3a5f; color: #7ab3e8; }
+    .chip.accent { background: #1e3a2a; color: #7ac870; }
+    .chip.accent:hover { background: #264e2f; }
+
+    /* Bottom-right floating tools (icon dock) */
+    #tool-dock {
+      position: absolute;
+      bottom: 14px;
+      left: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: rgba(20, 20, 20, 0.9);
+      border: 1px solid #2e2e2e;
+      border-radius: 8px;
+      padding: 5px;
+      z-index: 4;
+    }
+    .dock-btn {
+      position: relative;
+      width: var(--touch-target-min);
+      height: var(--touch-target-min);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      color: #888;
+      cursor: pointer;
+      font-size: 18px;
+      transition: background 0.1s, color 0.1s, border-color 0.1s;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: manipulation;
+    }
+    .dock-btn:hover { background: #2a2a2a; color: #ddd; }
+    .dock-btn.active { background: #1e3a5f; color: #7ab3e8; border-color: #3a6a9f; }
+    /* Touch cannot trigger hover — hide the popout label on touch devices.
+       Keep it visible for mouse-only desktop (hover: hover media query). */
+    .dock-btn .dock-label {
+      position: absolute;
+      left: calc(var(--touch-target-min) + 8px);
+      background: #2a2a2a;
+      color: #ddd;
+      padding: 4px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      white-space: nowrap;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.1s;
+      border: 1px solid #3a3a3a;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .dock-btn:hover .dock-label { opacity: 1; }
+    }
+
+    /* ── Right panel ────────────────────────────────────────────────────── */
+    #right-panel {
+      grid-area: right;
+      background: #1a1a1a;
+      border-left: 1px solid #2e2e2e;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    #region-preview-section {
+      flex: 0 0 180px;
+      min-height: 80px;
+      border-bottom: 1px solid #2e2e2e;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #region-previews {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      align-content: flex-start;
+    }
+
+    .preview-thumb {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      cursor: pointer;
+      border-radius: 4px;
+      padding: 3px;
+      min-width: var(--touch-target-min);
+      min-height: var(--touch-target-min);
+      border: 1px solid transparent;
+      transition: background 0.1s, border-color 0.1s;
+      touch-action: manipulation;
+    }
+    .preview-thumb:hover { background: #252525; border-color: #333; }
+    .preview-thumb.selected { border-color: #4a90d9; background: #192a40; }
+    .preview-thumb canvas { border-radius: 3px; display: block; }
+    .preview-label {
+      font-size: 10px;
+      color: #666;
+      max-width: 72px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: center;
+    }
+    .preview-thumb.selected .preview-label { color: #7ab3e8; }
+
+    #panel-resizer {
+      height: 4px;
+      background: #252525;
+      cursor: ns-resize;
+      flex-shrink: 0;
+      border-top: 1px solid #2e2e2e;
+      border-bottom: 1px solid #2e2e2e;
+      transition: background 0.1s;
+    }
+    #panel-resizer:hover { background: #3a6a9f; }
+
+    #inspector-section {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 60px;
+    }
+    #inspector-content { flex: 1; overflow-y: auto; }
+    #inspector-content .empty-hint { color: #555; padding: 16px; text-align: center; }
+
+    .inspector-row {
+      display: flex;
+      align-items: center;
+      padding: 4px 10px;
+      min-height: 36px;
+      gap: 6px;
+      border-bottom: 1px solid #232323;
+    }
+    .inspector-row label { color: #888; min-width: 60px; font-size: 11px; }
+    .inspector-row input[type="number"],
+    .inspector-row input[type="text"] {
+      flex: 1;
+      background: #222;
+      border: 1px solid #333;
+      border-radius: 3px;
+      color: #ddd;
+      padding: 6px 8px;
+      min-height: 32px;
+      /* 16 px keeps iOS Safari from auto-zooming on focus
+         (smaller fonts force a synthetic zoom-in animation). */
+      font-size: 16px;
+    }
+    .inspector-row input:focus { outline: none; border-color: #4a90d9; }
+    .inspector-row span { color: #ccc; font-size: 11px; }
+
+    /* ── Shortcuts cheatsheet (collapsible, pure markup) ─────────────────── */
+    .shortcuts-help {
+      border-top: 1px solid #2e2e2e;
+      flex-shrink: 0;
+      font-size: 11px;
+    }
+    .shortcuts-help > summary {
+      padding: 6px 10px;
+      cursor: pointer;
+      color: #888;
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      list-style: none;
+      touch-action: manipulation;
+    }
+    .shortcuts-help > summary::-webkit-details-marker { display: none; }
+    .shortcuts-help > summary::before { content: '⌨ '; opacity: 0.7; }
+    .shortcuts-help > summary:hover { color: #7ab3e8; }
+    .shortcuts-help table { width: 100%; border-collapse: collapse; }
+    .shortcuts-help td {
+      padding: 3px 10px;
+      border-top: 1px solid #232323;
+      color: #aaa;
+      vertical-align: top;
+    }
+    .shortcuts-help td:first-child {
+      color: #7ab3e8;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      width: 1%;
+    }
+
+    /* ── Timeline ───────────────────────────────────────────────────────── */
+    #timeline {
+      grid-area: timeline;
+      background: #181818;
+      border-top: 1px solid #2e2e2e;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #timeline-toolbar {
+      padding: 5px 10px;
+      background: #1c1c1c;
+      border-bottom: 1px solid #2e2e2e;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .tl-btn {
+      position: relative;
+      padding: 4px 10px;
+      min-height: 32px;                 /* visual */
+      background: #262626;
+      border: 1px solid #353535;
+      border-radius: 4px;
+      color: #aaa;
+      cursor: pointer;
+      font-size: 12px;
+      transition: background 0.1s;
+      touch-action: manipulation;
+    }
+    .tl-btn::before {
+      content: '';
+      position: absolute;
+      inset: -8px -4px;                 /* expand hit area to ~44 vertical */
+      min-height: var(--touch-target-min);
+    }
+    .tl-btn:hover { background: #303030; color: #ddd; }
+    .tl-btn.active { background: #1e3a5f; border-color: #3a6a9f; color: #7ab3e8; }
+    .tl-btn.accent { background: #1e3a2a; border-color: #2f7a3a; color: #7ac870; }
+    .tl-btn.accent:hover { background: #265a32; }
+    #time-display { color: #7ab3e8; font-size: 12px; font-variant-numeric: tabular-nums; min-width: 52px; }
+    #duration-input-wrap { margin-left: auto; display: flex; align-items: center; gap: 4px; font-size: 11px; color: #666; }
+    #duration-input-wrap input {
+      width: 52px; background: #222; border: 1px solid #333; border-radius: 3px;
+      color: #ddd; padding: 3px 5px; font-size: 11px;
+    }
+
+    #timeline-body { flex: 1; display: flex; overflow: hidden; min-height: 0; }
+    #timeline-labels { width: 150px; flex-shrink: 0; border-right: 1px solid #2e2e2e; overflow-y: auto; overflow-x: hidden; }
+    #timeline-tracks-wrap { flex: 1; position: relative; overflow: hidden; }
+    #timeline-ruler { height: 22px; background: #1c1c1c; border-bottom: 1px solid #2e2e2e; position: relative; cursor: pointer; user-select: none; }
+    #timeline-tracks { position: absolute; top: 22px; left: 0; right: 0; bottom: 0; overflow-y: auto; overflow-x: hidden; }
+    #timeline-scrubber {
+      position: absolute; top: 0; bottom: 0; width: 1px;
+      background: #e84a4a; pointer-events: none; z-index: 10; left: 0;
+    }
+    #timeline-scrubber::before {
+      content: '';
+      position: absolute; top: 0; left: -4px;
+      border: 5px solid transparent;
+      border-top-color: #e84a4a;
+    }
+    .track-label-row, .track-kf-row {
+      height: 22px;
+      border-bottom: 1px solid #222;
+      display: flex;
+      align-items: center;
+    }
+    .track-label-row { padding: 0 8px; font-size: 10px; color: #888; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .track-kf-row { position: relative; }
+    .kf-diamond {
+      position: absolute;
+      width: 12px; height: 12px;        /* visible diamond, was 7px */
+      background: #e8c44a;
+      transform: rotate(45deg);
+      cursor: pointer;
+      top: 50%; margin-top: -6px; margin-left: -6px;
+      touch-action: manipulation;
+    }
+    .kf-diamond:hover { background: #fff; }
+    .kf-diamond.selected { background: #e84a4a; }
+    /* Invisible 32×32 hit halo around each keyframe diamond. */
+    .kf-diamond::before {
+      content: '';
+      position: absolute;
+      /* counter-rotate so the halo stays an axis-aligned square */
+      transform: rotate(-45deg);
+      transform-origin: center;
+      left: 50%; top: 50%;
+      width: 32px; height: 32px;
+      margin-left: -16px; margin-top: -16px;
+    }
+
+    #timeline-empty {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      color: #555;
+      font-size: 12px;
+      pointer-events: none;
+    }
+
+    /* ── Graph (curve) editor — Feature 1 ───────────────────────────────────
+       Scoped tl-graph- classes appended for the graph view + easing presets.
+       Visual stand-in for bezier authoring; matches the dark purple/blue theme. */
+    .tl-graph-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .tl-graph-presets {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      background: #1a1a1a;
+      border-bottom: 1px solid #2e2e2e;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .tl-graph-preset-btn {
+      position: relative;
+      padding: 3px 9px;
+      min-height: 26px;
+      background: #232336;
+      border: 1px solid #3a3a52;
+      border-radius: 4px;
+      color: #b3a8e8;
+      cursor: pointer;
+      font-size: 11px;
+      transition: background 0.1s, color 0.1s;
+      touch-action: manipulation;
+    }
+    .tl-graph-preset-btn:hover { background: #2e2e4a; color: #d0c8ff; }
+    /* Inflate to a 44px-tall tap target without growing the visual chip. */
+    .tl-graph-preset-btn::before {
+      content: '';
+      position: absolute;
+      inset: -9px -4px;
+      min-height: var(--touch-target-min);
+    }
+
+    /* ── Event marker lane — Feature 3 ──────────────────────────────────────
+       Thin strip under the ruler. Flags positioned by event time. */
+    .tl-event-lane {
+      position: absolute;
+      top: 22px; left: 0; right: 0;
+      height: 18px;
+      background: #1f1a2e;
+      border-bottom: 1px solid #2e2e2e;
+      cursor: copy;
+      overflow: visible;
+      z-index: 5;
+    }
+    .tl-event-marker {
+      position: absolute;
+      top: 3px;
+      width: 0; height: 0;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-top: 11px solid #b07ae8;
+      margin-left: -5px;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .tl-event-marker:hover { border-top-color: #d0a8ff; }
+    .tl-event-marker.selected { border-top-color: #e84a4a; }
+    /* Invisible >=44px hit halo around the small flag (mirrors .kf-diamond::before). */
+    .tl-event-marker::before {
+      content: '';
+      position: absolute;
+      left: 50%; top: 50%;
+      width: 44px; height: 44px;
+      margin-left: -22px; margin-top: -22px;
+    }
+    .tl-event-editor {
+      position: absolute;
+      top: 20px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      background: #232032;
+      border: 1px solid #4a3a6a;
+      border-radius: 5px;
+      padding: 4px 5px;
+      z-index: 20;
+      box-shadow: 0 3px 10px rgba(0,0,0,0.5);
+    }
+    .tl-event-name-input {
+      width: 110px;
+      background: #1a1722;
+      border: 1px solid #3a3a52;
+      border-radius: 3px;
+      color: #ddd;
+      padding: 4px 6px;
+      /* 16px font prevents iOS Safari auto-zoom on focus. */
+      font-size: 16px;
+    }
+    .tl-event-name-input:focus { outline: none; border-color: #7ab3e8; }
+    .tl-event-del-btn {
+      position: relative;
+      min-width: 28px;
+      min-height: 28px;
+      background: #3a2020;
+      border: 1px solid #5a3030;
+      border-radius: 3px;
+      color: #e8a0a0;
+      cursor: pointer;
+      font-size: 12px;
+      touch-action: manipulation;
+    }
+    .tl-event-del-btn:hover { background: #4a2828; color: #ffd5d5; }
+    .tl-event-del-btn::before {
+      content: '';
+      position: absolute;
+      inset: -8px;
+      min-width: var(--touch-target-min);
+      min-height: var(--touch-target-min);
+    }
+
+    /* ── Scrollbars ─────────────────────────────────────────────────────── */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #1a1a1a; }
+    ::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #4a4a4a; }
+
+    /* Toast — anchored above the iPad home-indicator safe-area. */
+    #toast {
+      position: fixed;
+      bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      max-width: calc(100vw - 32px);
+      background: #2a2a2a;
+      border: 1px solid #4a90d9;
+      color: #e0e0e0;
+      padding: 10px 18px;
+      border-radius: 6px;
+      font-size: 13px;
+      line-height: 1.4;
+      opacity: 0;
+      transition: opacity 0.2s, transform 0.2s;
+      pointer-events: none;
+      z-index: 100;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+    }
+    #toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    #toast.success { border-color: #4ae880; color: #c8f0c4; }
+    #toast.error   {
+      border-color: #e84a4a;
+      background: #3a1a1a;
+      color: #ffd5d5;
+      box-shadow: 0 4px 16px rgba(232, 74, 74, 0.35);
+    }
+  </style>
+  <script>
+    // ─── Soft-keyboard reflow (Phase 1, P009) ──────────────────────────────
+    // iOS Safari doesn't reflow `100vh` when the soft keyboard appears, but
+    // `visualViewport` exposes the actual usable area. Toggle a body class so
+    // CSS can hide the bottom timeline / shrink the layout while the keyboard
+    // is up, then restore the moment it dismisses.
+    (function () {
+      var vv = window.visualViewport;
+      if (!vv) return;
+      var KEYBOARD_PX_THRESHOLD = 150;
+      function update() {
+        var occluded = window.innerHeight - vv.height;
+        var open = occluded > KEYBOARD_PX_THRESHOLD;
+        document.body.classList.toggle('keyboard-open', open);
+      }
+      vv.addEventListener('resize', update);
+      vv.addEventListener('scroll', update);
+      // Some keyboards only fire on focus events — belt & braces.
+      window.addEventListener('focusin', function () { setTimeout(update, 50); });
+      window.addEventListener('focusout', function () {
+        setTimeout(function () {
+          document.body.classList.remove('keyboard-open');
+        }, 100);
+      });
+    })();
+  </script>
+</head>
+<body>
+<div id="app">
+
+  <!-- ── Toolbar (numbered workflow) ── -->
+  <div id="toolbar">
+    <div id="tab-bar">
+      <button class="tab-btn active" data-mode="edit"><span class="step-num">1</span>Cut</button>
+      <span class="tab-arrow">›</span>
+      <button class="tab-btn" data-mode="layout"><span class="step-num">2</span>Pose</button>
+      <span class="tab-arrow">›</span>
+      <button class="tab-btn" data-mode="rig"><span class="step-num">3</span>Rig</button>
+      <span class="tab-arrow">›</span>
+      <button class="tab-btn" data-mode="animate"><span class="step-num">4</span>Animate</button>
+    </div>
+    <div id="toolbar-actions">
+      <button class="header-btn" id="undo-btn" title="Undo (Ctrl/Cmd+Z)" disabled>↶</button>
+      <button class="header-btn" id="redo-btn" title="Redo (Ctrl/Cmd+Shift+Z)" disabled>↷</button>
+      <button class="header-btn" id="help-btn" title="Take the guided tour — learn MMP in a minute">❔ Tour</button>
+      <button class="header-btn primary" id="import-btn">↑ Import Image</button>
+      <button class="header-btn" id="export-btn">↓ Export</button>
+      <button class="header-btn subtle" id="dump-logs-btn" title="Copy debug logs">⚙</button>
+    </div>
+  </div>
+
+  <!-- ── Tip bar (contextual guidance) ── -->
+  <div id="tipbar">
+    <span id="tip-text">Click "Import Image" or drop a PNG to get started.</span>
+    <span class="tip-actions" id="tip-actions"></span>
+  </div>
+
+  <!-- ── Left panel ── -->
+  <div id="left-panel">
+    <div class="panel-section" style="flex:0 0 auto">
+      <div class="panel-header">
+        <span>Parts <span class="count" id="region-count">0</span></span>
+      </div>
+      <div class="panel-list" id="region-list" style="max-height:160px"></div>
+    </div>
+    <div class="panel-section" style="flex:0 0 auto">
+      <div class="panel-header">
+        <span>Bones <span class="count" id="bone-count">0</span></span>
+        <button id="btn-del-bone" class="danger" title="Delete selected bone">×</button>
+      </div>
+      <div class="panel-list" id="bone-list" style="max-height:160px"></div>
+    </div>
+    <div class="panel-section" style="flex:0 0 auto">
+      <div class="panel-header">
+        <span>Animations <span class="count" id="anim-count">0</span></span>
+        <button id="btn-add-anim" title="New animation">+</button>
+      </div>
+      <div class="panel-list" id="anim-list" style="max-height:160px"></div>
+    </div>
+  </div>
+
+  <!-- ── Canvas ── -->
+  <div id="canvas-wrap">
+    <canvas id="gl-canvas"></canvas>
+    <canvas id="overlay-canvas"></canvas>
+    <canvas id="compose-canvas"></canvas>
+    <canvas id="compose-overlay"></canvas>
+
+    <!-- Floating action chips (mode-specific quick actions) -->
+    <div id="action-chips"></div>
+
+    <!-- Floating tool dock (mode-specific tools) -->
+    <div id="tool-dock"></div>
+
+    <!-- Onboarding overlay -->
+    <div id="onboarding">
+      <div class="onboard-icon">🎨</div>
+      <div class="onboard-title">Bring a character to life</div>
+      <div class="onboard-sub">
+        Four steps: <b>①&nbsp;Cut</b> your art into parts → <b>②&nbsp;Pose</b> them into a character →
+        <b>③&nbsp;Rig</b> with bones → <b>④&nbsp;Animate</b>.<br>
+        New here? <b>Load the example</b> to explore a finished, rigged character — or import your own PNG.
+      </div>
+      <div class="onboard-cta">
+        <button class="onboard-btn" id="onboard-tour" title="A 1-minute guided walkthrough of how MMP works">🎓 Take the Tour</button>
+        <button class="onboard-btn secondary" id="onboard-example" title="Open a fully rigged, animated sample character to learn from">✨ Load Example</button>
+        <button class="onboard-btn secondary" id="onboard-import" title="Import a PNG (best on a plain or transparent background)">↑ Import Image</button>
+        <button class="onboard-btn secondary" id="onboard-load" title="Open a saved .json project">Load Project</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Right panel ── -->
+  <div id="right-panel">
+    <div id="region-preview-section">
+      <div class="panel-header">
+        <span>Part Previews</span>
+        <button id="btn-del-region" class="danger" title="Delete selected part">×</button>
+      </div>
+      <div id="region-previews"></div>
+    </div>
+
+    <div id="panel-resizer"></div>
+
+    <div id="inspector-section">
+      <div class="panel-header">Inspector</div>
+      <div id="inspector-content">
+        <div class="empty-hint">Select a part, bone, or keyframe to edit.</div>
+      </div>
+      <details class="shortcuts-help">
+        <summary>Keyboard Shortcuts</summary>
+        <table>
+          <tr><td>1 / 2 / 3 / 4</td><td>Switch mode (Cut / Pose / Rig / Animate)</td></tr>
+          <tr><td>Space</td><td>Play / pause</td></tr>
+          <tr><td>K</td><td>Add keyframe at playhead</td></tr>
+          <tr><td>Del / Backspace</td><td>Delete selected bone or part</td></tr>
+          <tr><td>Ctrl/⌘ + Z</td><td>Undo</td></tr>
+          <tr><td>Ctrl/⌘ + Shift + Z</td><td>Redo</td></tr>
+          <tr><td>Ctrl + Y</td><td>Redo</td></tr>
+          <tr><td>Ctrl/⌘ + C / V</td><td>Copy / paste keyframes at playhead</td></tr>
+          <tr><td>Ctrl/⌘ + S</td><td>Export project</td></tr>
+          <tr><td>N</td><td>New animation</td></tr>
+          <tr><td>, / .</td><td>Step one frame back / forward</td></tr>
+          <tr><td>[ / ]</td><td>Jump to previous / next keyframe</td></tr>
+          <tr><td>Arrows</td><td>Nudge selection (Shift = ×10)</td></tr>
+        </table>
+      </details>
+    </div>
+  </div>
+
+  <!-- ── Timeline ── -->
+  <div id="timeline">
+    <div id="timeline-toolbar">
+      <button class="tl-btn" id="btn-play" title="Play / Pause (Space)">▶</button>
+      <button class="tl-btn" id="btn-loop" title="Loop">↻</button>
+      <button class="tl-btn" id="btn-add-kf" title="Add keyframe at playhead">◆ Keyframe</button>
+      <span id="time-display">0.00s</span>
+      <div id="duration-input-wrap">
+        Duration: <input type="number" id="anim-duration" value="2" min="0.1" step="0.1"> s
+      </div>
+    </div>
+    <div id="timeline-body">
+      <div id="timeline-labels"></div>
+      <div id="timeline-tracks-wrap">
+        <div id="timeline-ruler"></div>
+        <div id="timeline-tracks"></div>
+        <div id="timeline-scrubber"></div>
+        <div id="timeline-empty">No animation. Click "+" next to Animations or use a preset above.</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<div id="toast"></div>
+
+<input type="file" id="file-atlas" accept="image/png,image/jpeg,image/webp" style="display:none">
+<input type="file" id="file-project" accept="application/json" style="display:none">
+
+<script type="module" src="/src/main.js"></script>
+∫</body>
+</html>
+<!-- MMP character embed (in-page API; headless mmp-runtime.js is WIP) -->
+<canvas id="mmp"></canvas>

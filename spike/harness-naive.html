@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MMP NAIVE Puppet Harness (§7)</title>
+<style>
+  body { margin: 0; background: #111; overflow: hidden; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 8px; left: 8px;
+    color: #0f0; font: 13px/1.6 monospace;
+    background: rgba(0,0,0,0.7); padding: 8px 12px; border-radius: 4px;
+    pointer-events: none; white-space: pre;
+  }
+  #controls {
+    position: fixed; bottom: 8px; left: 8px;
+    font: 13px/1.8 monospace; color: #ccc;
+    background: rgba(0,0,0,0.7); padding: 8px 12px; border-radius: 4px;
+  }
+  button {
+    margin: 0 4px; padding: 2px 10px;
+    background: #333; color: #ccc; border: 1px solid #666; border-radius: 3px;
+    cursor: pointer; font: 12px monospace;
+  }
+  button:hover { background: #555; }
+  #n-input {
+    width: 50px; background: #222; color: #ccc;
+    border: 1px solid #666; border-radius: 3px; font: 12px monospace;
+    padding: 2px 4px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">loading...</div>
+<div id="controls">
+  N: <input id="n-input" type="number" min="1" max="200" value="10">
+  <button onclick="setN(parseInt(document.getElementById('n-input').value)||10)">Set</button>
+  &nbsp;|&nbsp;
+  <button onclick="setN(1)">1</button>
+  <button onclick="setN(10)">10</button>
+  <button onclick="setN(25)">25</button>
+  <button onclick="setN(50)">50</button>
+  <button onclick="setN(100)">100</button>
+  <button onclick="setN(200)">200</button>
+</div>
+
+<script>
+'use strict';
+
+// ============================================================
+// SPEC §1 — PINNED constants (identical across all artifacts)
+// ============================================================
+const PARTS_PER_PUPPET   = 6;    // torso, head, upperArmL, lowerArmL, upperArmR, lowerArmR
+const VERTS_PER_PART     = 50;
+const INDICES_PER_PART   = 90;   // 30 tris × 3
+const VERTS_PER_PUPPET   = PARTS_PER_PUPPET * VERTS_PER_PART;  // 300
+const INDICES_PER_PUPPET = PARTS_PER_PUPPET * INDICES_PER_PART; // 540
+const BONES_PER_PUPPET   = 8;
+const INFLUENCES         = 4;
+const K_MORPHS           = 3;
+const MAX_N              = 200;
+const TAU                = Math.PI * 2;
+const PI                 = Math.PI;
+
+// NAIVE stride: after CPU deform only [x, y, u, v] = 4 floats/vert
+const STRIDE_NAIVE_F = 4;
+
+// Full VBO stride (rest data): 18 floats/vert (spec §3.1)
+const STRIDE_FULL_F = 18; // x,y,u,v,bi0..3,bw0..3,dm0_xy,dm1_xy,dm2_xy
+
+// Bone parent table, spec §1.1 (LOCAL index order 0→7)
+const BONE_PARENT = [-1, 0, 1, 1, 3, 1, 5, 0]; // bone 0 = root (no parent)
+
+// ============================================================
+// SPEC §1.2 — Deterministic PRNG (mulberry32, PINNED)
+// ============================================================
+function rng(seed) {
+  return function() {
+    seed |= 0;
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ============================================================
+// Atlas texture — procedurally generated 512×512, 4×4 grid
+// ============================================================
+function buildAtlas(gl) {
+  const SIZE = 512, COLS = 4, ROWS = 4;
+  const cellW = SIZE / COLS, cellH = SIZE / ROWS;
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = offCanvas.height = SIZE;
+  const ctx = offCanvas.getContext('2d');
+  // Color palette for 16 cells (6 parts use the first 6)
+  const COLORS = [
+    '#4a8fcc','#e8b87a','#d46060','#d46060', // torso,head,uArmL,lArmL
+    '#6060d4','#6060d4','#ccaa44','#44cc88',
+    '#cc44aa','#88cc44','#44ccaa','#cc8844',
+    '#8844cc','#44aacc','#cc4488','#aaccee'
+  ];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const idx = r * COLS + c;
+      ctx.fillStyle = COLORS[idx % COLORS.length];
+      ctx.fillRect(c * cellW + 1, r * cellH + 1, cellW - 2, cellH - 2);
+      ctx.strokeStyle = '#222';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(c * cellW + 0.5, r * cellH + 0.5, cellW - 1, cellH - 1);
+    }
+  }
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, offCanvas);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  return tex;
+}
+
+// UV rect for part index p (6 parts → first 6 cells of the 4×4 atlas)
+function partUVRect(partIdx) {
+  const COLS = 4, ROWS = 4;
+  const c = partIdx % COLS, r = Math.floor(partIdx / COLS);
+  const cellW = 1 / COLS, cellH = 1 / ROWS;
+  const pad = 0.02;
+  return {
+    u0: c * cellW + pad, v0: r * cellH + pad,
+    u1: (c + 1) * cellW - pad, v1: (r + 1) * cellH - pad
+  };
+}
+
+// ============================================================
+// Puppet geometry — built once at load, stored in puppetData[]
+// Per-puppet arrays (rest positions, UVs, bone idx/weights, morphs, EBO)
+// For NAIVE we keep full rest data so we can CPU-deform each frame.
+// ============================================================
+
+// Part UV layout within the puppet's 2D extent: bounding boxes
+// (approximate body layout in local [-1,1]² space)
+const PART_BOUNDS = [
+  // [cx, cy, halfW, halfH]  — torso, head, upperArmL, lowerArmL, upperArmR, lowerArmR
+  [ 0.00,  0.00, 0.30, 0.40], // torso
+  [ 0.00,  0.55, 0.20, 0.18], // head
+  [-0.38,  0.18, 0.12, 0.28], // upperArmL
+  [-0.38, -0.18, 0.10, 0.24], // lowerArmL
+  [ 0.38,  0.18, 0.12, 0.28], // upperArmR
+  [ 0.38, -0.18, 0.10, 0.24], // lowerArmR
+];
+
+// Bone-influence assignment per part (primary bone + blend candidate)
+// Part 0(torso): bones 0+1;  Part 1(head): bones 2;
+// Part 2(uArmL): bones 3;    Part 3(lArmL): bones 4;
+// Part 4(uArmR): bones 5;    Part 5(lArmR): bones 6
+const PART_PRIMARY_BONE = [0, 2, 3, 4, 5, 6];
+const PART_SECONDARY_BONE = [1, 1, 1, 3, 1, 5];
+
+// Bind TRS for the 8 bones (tx, ty, rot, sx, sy) in local-puppet space
+const BONE_BIND_TRS = [
+  // root/hip
+  [ 0.00,  0.00, 0.0, 1.0, 1.0],
+  // spine
+  [ 0.00,  0.20, 0.0, 1.0, 1.0],
+  // head
+  [ 0.00,  0.55, 0.0, 1.0, 1.0],
+  // upperArmL
+  [-0.28,  0.22, 0.0, 1.0, 1.0],
+  // lowerArmL
+  [-0.38, -0.05, 0.0, 1.0, 1.0],
+  // upperArmR
+  [ 0.28,  0.22, 0.0, 1.0, 1.0],
+  // lowerArmR
+  [ 0.38, -0.05, 0.0, 1.0, 1.0],
+  // bone7 (reserved)
+  [ 0.00, -0.40, 0.0, 1.0, 1.0],
+];
+
+// mat3 operations (column-major, matching src/math/Mat3.js)
+function mat3Identity(out) {
+  out[0]=1; out[1]=0; out[2]=0;
+  out[3]=0; out[4]=1; out[5]=0;
+  out[6]=0; out[7]=0; out[8]=1;
+}
+function mat3FromTRS(out, tx, ty, rot, sx, sy) {
+  const c = Math.cos(rot), s = Math.sin(rot);
+  out[0]=c*sx; out[1]=s*sx; out[2]=0;
+  out[3]=-s*sy; out[4]=c*sy; out[5]=0;
+  out[6]=tx;   out[7]=ty;   out[8]=1;
+}
+function mat3Mul(out, a, b) {
+  // out = a * b  (column-major: a is applied first, b second)
+  const a0=a[0],a1=a[1],a2=a[2],a3=a[3],a4=a[4],a5=a[5],a6=a[6],a7=a[7],a8=a[8];
+  const b0=b[0],b1=b[1],b2=b[2],b3=b[3],b4=b[4],b5=b[5],b6=b[6],b7=b[7],b8=b[8];
+  out[0]=a0*b0+a3*b1+a6*b2;
+  out[1]=a1*b0+a4*b1+a7*b2;
+  out[2]=a2*b0+a5*b1+a8*b2;
+  out[3]=a0*b3+a3*b4+a6*b5;
+  out[4]=a1*b3+a4*b4+a7*b5;
+  out[5]=a2*b3+a5*b4+a8*b5;
+  out[6]=a0*b6+a3*b7+a6*b8;
+  out[7]=a1*b6+a4*b7+a7*b8;
+  out[8]=a2*b6+a5*b7+a8*b8;
+}
+function mat3Inverse(out, m) {
+  const a=m[0],b=m[1],c=m[2],d=m[3],e=m[4],f=m[5],g=m[6],h=m[7],k=m[8];
+  const det = a*(e*k-f*h) - d*(b*k-c*h) + g*(b*f-c*e);
+  const inv = 1.0 / det;
+  out[0]=(e*k-f*h)*inv; out[1]=(c*h-b*k)*inv; out[2]=(b*f-c*e)*inv;
+  out[3]=(f*g-d*k)*inv; out[4]=(a*k-c*g)*inv; out[5]=(c*d-a*f)*inv;
+  out[6]=(d*h-e*g)*inv; out[7]=(b*g-a*h)*inv; out[8]=(a*e-b*d)*inv;
+}
+function mat3TransformPoint(m, x, y) {
+  return {
+    x: m[0]*x + m[3]*y + m[6],
+    y: m[1]*x + m[4]*y + m[7]
+  };
+}
+
+// ============================================================
+// Build per-puppet rest data (run once)
+// Returns an array of N puppet objects, each with:
+//   restPos   Float32Array(300*2)   — rest x,y per vertex (all 6 parts flattened)
+//   uvs       Float32Array(300*2)   — u,v per vertex
+//   boneIdx   Float32Array(300*4)   — LOCAL bone indices (float-encoded)
+//   boneWt    Float32Array(300*4)   — bone weights summing to 1
+//   morph     [Float32Array(300*2) × 3]  — 3 morph deltas
+//   ebo       Uint16Array(540)       — absolute vertex indices per part (already offset)
+//   invRest   Float32Array(8*9)      — inverse rest mats per bone
+//   bindTRS   Float32Array(8*5)      — jittered bind TRS per bone
+//   phase     number
+//   modelMat  Float32Array(9)
+// ============================================================
+function buildAllPuppets(N, gridCols) {
+  const puppets = [];
+  for (let i = 0; i < N; i++) {
+    const rand = rng(i * 7919 + 1);
+    const phase = i * 0.61803398875 * TAU; // spec §1.2
+
+    // Placement on grid
+    const col = i % gridCols;
+    const row = Math.floor(i / gridCols);
+    const span = 2.0 / gridCols;            // world units per cell
+    const scaleJitter = 0.9 + rand() * 0.2; // 0.9..1.1
+    const cx = -1.0 + span * (col + 0.5);
+    const cy =  1.0 - span * (row + 0.5);
+    const modelMat = new Float32Array(9);
+    // model = translate(cx,cy) * scale(s*span/2, s*span/2)
+    const s = scaleJitter * span * 0.5;
+    modelMat[0]=s; modelMat[1]=0; modelMat[2]=0;
+    modelMat[3]=0; modelMat[4]=s; modelMat[5]=0;
+    modelMat[6]=cx; modelMat[7]=cy; modelMat[8]=1;
+
+    // Jittered bind TRS per bone (±5% per spec §1.2)
+    const bindTRS = new Float32Array(BONES_PER_PUPPET * 5);
+    for (let b = 0; b < BONES_PER_PUPPET; b++) {
+      const base = BONE_BIND_TRS[b];
+      const bRng = rng(i * 101 + b * 13);
+      const jit = () => (bRng() * 2 - 1) * 0.05;
+      bindTRS[b*5+0] = base[0] * (1 + jit());
+      bindTRS[b*5+1] = base[1] * (1 + jit());
+      bindTRS[b*5+2] = base[2] + jit() * 0.1;
+      bindTRS[b*5+3] = base[3] * (1 + jit() * 0.2);
+      bindTRS[b*5+4] = base[4] * (1 + jit() * 0.2);
+    }
+
+    // Build inverse-rest mats (DFS pass over bones 0→7)
+    const invRest  = new Float32Array(BONES_PER_PUPPET * 9);
+    const bWorld   = new Array(BONES_PER_PUPPET).fill(null).map(()=>new Float32Array(9));
+    const scratch  = new Float32Array(9);
+    const scratch2 = new Float32Array(9);
+    for (let b = 0; b < BONES_PER_PUPPET; b++) {
+      mat3FromTRS(scratch,
+        bindTRS[b*5+0], bindTRS[b*5+1], bindTRS[b*5+2],
+        bindTRS[b*5+3], bindTRS[b*5+4]);
+      const par = BONE_PARENT[b];
+      if (par === -1) {
+        bWorld[b].set(scratch);
+      } else {
+        mat3Mul(bWorld[b], bWorld[par], scratch);
+      }
+      mat3Inverse(scratch2, bWorld[b]);
+      invRest.set(scratch2, b * 9);
+    }
+
+    // Generate vertices per part
+    const restPos  = new Float32Array(VERTS_PER_PUPPET * 2);
+    const uvs      = new Float32Array(VERTS_PER_PUPPET * 2);
+    const boneIdx  = new Float32Array(VERTS_PER_PUPPET * 4);
+    const boneWt   = new Float32Array(VERTS_PER_PUPPET * 4);
+    const morph0   = new Float32Array(VERTS_PER_PUPPET * 2); // breathe
+    const morph1   = new Float32Array(VERTS_PER_PUPPET * 2); // blink
+    const morph2   = new Float32Array(VERTS_PER_PUPPET * 2); // lookX
+    const ebo      = new Uint16Array(INDICES_PER_PUPPET);
+
+    for (let p = 0; p < PARTS_PER_PUPPET; p++) {
+      const [pcx, pcy, phw, phh] = PART_BOUNDS[p];
+      const uvRect = partUVRect(p);
+      const vBase = p * VERTS_PER_PART;
+      const iBase = p * INDICES_PER_PART;
+      const primBone = PART_PRIMARY_BONE[p];
+      const secBone  = PART_SECONDARY_BONE[p];
+      const vRng     = rng(i * 9973 + p * 67);
+
+      // Place vertices in a grid + jitter within the part bounding box
+      const gSide = Math.ceil(Math.sqrt(VERTS_PER_PART)); // 8 (64 > 50)
+      for (let v = 0; v < VERTS_PER_PART; v++) {
+        const gc = v % gSide, gr = Math.floor(v / gSide);
+        // normalized [0,1] in part cell
+        const nx = (gc + 0.5) / gSide;
+        const ny = (gr + 0.5) / gSide;
+        // local space before jitter
+        const lx0 = pcx + (nx * 2 - 1) * phw;
+        const ly0 = pcy + (ny * 2 - 1) * phh;
+        // ±3% extent jitter per spec §1.2
+        const ext = Math.max(phw, phh) * 2;
+        const jx  = (vRng() * 2 - 1) * 0.03 * ext;
+        const jy  = (vRng() * 2 - 1) * 0.03 * ext;
+        const lx  = lx0 + jx;
+        const ly  = ly0 + jy;
+
+        const vi = vBase + v;
+        restPos[vi*2+0] = lx;
+        restPos[vi*2+1] = ly;
+
+        // UV: bilinear mapping of vertex local position into atlas cell
+        const tu = (lx - (pcx - phw)) / (phw * 2);
+        const tv = (ly - (pcy - phh)) / (phh * 2);
+        uvs[vi*2+0] = uvRect.u0 + tu * (uvRect.u1 - uvRect.u0);
+        uvs[vi*2+1] = uvRect.v0 + tv * (uvRect.v1 - uvRect.v0);
+
+        // Bone influences: primary bone gets weight 0.8, secondary 0.2 (simple 2-bone blend)
+        boneIdx[vi*4+0] = primBone; boneIdx[vi*4+1] = secBone;
+        boneIdx[vi*4+2] = 0;        boneIdx[vi*4+3] = 0;
+        boneWt [vi*4+0] = 0.8;      boneWt [vi*4+1] = 0.2;
+        boneWt [vi*4+2] = 0.0;      boneWt [vi*4+3] = 0.0;
+
+        // Morph deltas: small ±5%-jittered offsets in rest space per spec §1.2
+        const mRng = rng(i * 3001 + p * 53 + v);
+        const mExt = ext * 0.05;
+        // breathe: slight vertical swell
+        morph0[vi*2+0] = (mRng()*2-1)*mExt*0.5;
+        morph0[vi*2+1] = (mRng()*2-1)*mExt + ly * 0.04;
+        // blink (only meaningful for head, but baked for all): slight squint
+        morph1[vi*2+0] = (mRng()*2-1)*mExt*0.3;
+        morph1[vi*2+1] = (mRng()*2-1)*mExt*0.5;
+        // lookX: horizontal shift
+        morph2[vi*2+0] = (mRng()*2-1)*mExt + lx * 0.06;
+        morph2[vi*2+1] = (mRng()*2-1)*mExt*0.2;
+      }
+
+      // Build triangle fan / strip for this part (30 tris from VERTS_PER_PART=50 verts)
+      // Use a simple grid triangulation (only need 30 tris, so we use first 7*7=49 → 30)
+      let ti = iBase;
+      let triCount = 0;
+      outer: for (let gr = 0; gr < gSide - 1 && triCount < 30; gr++) {
+        for (let gc = 0; gc < gSide - 1 && triCount < 30; gc++) {
+          const v00 = vBase + gr * gSide + gc;
+          const v10 = vBase + gr * gSide + gc + 1;
+          const v01 = vBase + (gr + 1) * gSide + gc;
+          const v11 = vBase + (gr + 1) * gSide + gc + 1;
+          if (v00 - vBase >= VERTS_PER_PART || v10 - vBase >= VERTS_PER_PART ||
+              v01 - vBase >= VERTS_PER_PART || v11 - vBase >= VERTS_PER_PART) continue;
+          // Two tris per quad (need exactly 30 tris = 60 indices ... we have 90 slots)
+          // Pad to 90 by repeating last tri if needed.
+          ebo[ti++] = v00; ebo[ti++] = v10; ebo[ti++] = v01; triCount++;
+          if (triCount < 30) { ebo[ti++] = v10; ebo[ti++] = v11; ebo[ti++] = v01; triCount++; }
+        }
+      }
+      // If fewer than 30 tris generated (edge case), fill remainder with degenerate
+      while (triCount < 30) {
+        const last = ti > iBase + 2 ? ebo[ti - 1] : vBase;
+        ebo[ti++] = last; ebo[ti++] = last; ebo[ti++] = last;
+        triCount++;
+      }
+    }
+
+    puppets.push({
+      restPos, uvs, boneIdx, boneWt,
+      morph: [morph0, morph1, morph2],
+      ebo,
+      invRest,
+      bindTRS,
+      phase,
+      modelMat
+    });
+  }
+  return puppets;
+}
+
+// ============================================================
+// WebGL setup
+// ============================================================
+const canvas = document.getElementById('c');
+canvas.width  = window.innerWidth;
+canvas.height = window.innerHeight;
+const gl = canvas.getContext('webgl2', { antialias: false });
+if (!gl) { document.body.innerHTML = '<p style="color:red">WebGL2 not available</p>'; }
+
+function compileShader(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
+    throw new Error('Shader compile error:\n' + gl.getShaderInfoLog(sh));
+  return sh;
+}
+function linkProgram(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, vs); gl.attachShader(p, fs);
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error('Program link error:\n' + gl.getProgramInfoLog(p));
+  return p;
+}
+
+// ============================================================
+// SPEC §7 — NAIVE vertex shader: trivial pass-through
+// CPU has already applied morph + LBS; shader just projects.
+// ============================================================
+const NAIVE_VERT_SRC = `#version 300 es
+precision highp float;
+in vec2 a_position;  // final world-space position (post-deform, post-model)
+in vec2 a_uv;
+uniform mat3 u_view;
+uniform mat3 u_proj;
+out vec2 v_uv;
+void main() {
+  // NAIVE hot path: all deformation done on CPU; shader is trivial pass-through
+  vec3 clip = u_proj * u_view * vec3(a_position, 1.0);
+  gl_Position = vec4(clip.xy, 0.0, 1.0);
+  v_uv = a_uv;
+}`;
+
+// SPEC §4 — shared fragment shader (identical to gpu.html)
+const FRAG_SRC = `#version 300 es
+precision mediump float;
+uniform sampler2D u_atlas;
+uniform float u_alpha;
+in vec2 v_uv;
+out vec4 fragColor;
+void main() {
+  vec4 c = texture(u_atlas, v_uv) * u_alpha;
+  if (c.a < 0.01) discard;
+  fragColor = c;
+}`;
+
+const prog = linkProgram(
+  compileShader(gl.VERTEX_SHADER, NAIVE_VERT_SRC),
+  compileShader(gl.FRAGMENT_SHADER, FRAG_SRC)
+);
+
+const u_view  = gl.getUniformLocation(prog, 'u_view');
+const u_proj  = gl.getUniformLocation(prog, 'u_proj');
+const u_atlas = gl.getUniformLocation(prog, 'u_atlas');
+const u_alpha = gl.getUniformLocation(prog, 'u_alpha');
+
+// Atlas bound once before draw loop (spec §2)
+const atlasTex = buildAtlas(gl);
+gl.activeTexture(gl.TEXTURE0);
+gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+
+// View / proj (simple orthographic: NDC-pass-through since placement already in [-1,1])
+const VIEW_MAT  = new Float32Array([1,0,0, 0,1,0, 0,0,1]);
+const PROJ_MAT  = new Float32Array([1,0,0, 0,1,0, 0,0,1]);
+
+// ============================================================
+// Per-part GPU resources (VAO + VBO + EBO per part per puppet)
+// ============================================================
+// For NAIVE we create one VAO/VBO/EBO per PART (not per puppet), as §7 requires.
+// We preallocate up to MAX_N * PARTS_PER_PUPPET pairs.
+// Each part's VBO is re-uploaded every frame via bufferData (DYNAMIC_DRAW).
+// ============================================================
+
+const partVAOs = new Array(MAX_N * PARTS_PER_PUPPET).fill(null);
+const partVBOs = new Array(MAX_N * PARTS_PER_PUPPET).fill(null);
+const partEBOs = new Array(MAX_N * PARTS_PER_PUPPET).fill(null);
+
+function initGpuResources(N, puppets) {
+  for (let i = 0; i < N; i++) {
+    for (let p = 0; p < PARTS_PER_PUPPET; p++) {
+      const slot = i * PARTS_PER_PUPPET + p;
+      // Create or reuse
+      if (!partVAOs[slot]) {
+        partVAOs[slot] = gl.createVertexArray();
+        partVBOs[slot] = gl.createBuffer();
+        partEBOs[slot] = gl.createBuffer();
+      }
+      gl.bindVertexArray(partVAOs[slot]);
+
+      // EBO (static — topology doesn't change)
+      const iBase = p * INDICES_PER_PART;
+      const partEboData = puppets[i].ebo.subarray(iBase, iBase + INDICES_PER_PART);
+      // Reindex to local 0..49
+      const localEbo = new Uint16Array(INDICES_PER_PART);
+      const vBase = p * VERTS_PER_PART;
+      for (let k = 0; k < INDICES_PER_PART; k++) {
+        localEbo[k] = partEboData[k] - vBase;
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, partEBOs[slot]);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, localEbo, gl.STATIC_DRAW);
+
+      // VBO: preallocate placeholder (will be overwritten each frame with bufferData)
+      // NAIVE stride = 4 floats [x,y,u,v]
+      gl.bindBuffer(gl.ARRAY_BUFFER, partVBOs[slot]);
+      gl.bufferData(gl.ARRAY_BUFFER, VERTS_PER_PART * STRIDE_NAIVE_F * 4, gl.DYNAMIC_DRAW);
+
+      // Attribute pointers (always [x,y,u,v])
+      const aPos = gl.getAttribLocation(prog, 'a_position');
+      const aUV  = gl.getAttribLocation(prog, 'a_uv');
+      const stride = STRIDE_NAIVE_F * 4; // bytes
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(aUV);
+      gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, stride, 8);
+
+      gl.bindVertexArray(null);
+    }
+  }
+}
+
+// ============================================================
+// SPEC §1.3 — Animation drivers (PINNED, identical across artifacts)
+// ============================================================
+function computeMorphWeights(t, phase) {
+  const wb = 0.5 + 0.5 * Math.sin(t * 2.0 + phase);
+  const wk = Math.pow(0.5 + 0.5 * Math.sin(t * 5.0 + phase * 1.7), 16);
+  const wl = 0.5 + 0.5 * Math.sin(t * 0.8 + phase * 0.5);
+  return [wb, wk, wl];
+}
+
+// Compute animated world bone mats for puppet i at time t
+// Returns Float32Array(8*9) of world skinning mats (world * invRest)
+const _boneLocal = new Float32Array(9);
+const _boneScratch = new Float32Array(9);
+const _boneWorld_frames = new Array(BONES_PER_PUPPET).fill(null).map(()=>new Float32Array(9));
+
+function computeBoneSkinMats(puppet, t) {
+  const { bindTRS, invRest, phase } = puppet;
+  // Animated rotations per spec §1.3
+  const r1 = 0.08  * Math.sin(t * 1.5 + phase);
+  const r2 = 0.05  * Math.sin(t * 2.0 + phase + 0.5);
+  const r3 = 0.30  * Math.sin(t * 1.2 + phase);
+  const r4 = 0.20  * Math.sin(t * 1.2 + phase + 0.4);
+  const r5 = 0.30  * Math.sin(t * 1.2 + phase + PI);
+  const r6 = 0.20  * Math.sin(t * 1.2 + phase + PI + 0.4);
+  const animRot = [0, r1, r2, r3, r4, r5, r6, 0]; // per bone
+
+  const skinMats = new Float32Array(BONES_PER_PUPPET * 9);
+
+  // DFS forward pass bone 0→7 (topological order, spec §1.1)
+  for (let b = 0; b < BONES_PER_PUPPET; b++) {
+    const tx  = bindTRS[b*5+0], ty  = bindTRS[b*5+1];
+    const rot = bindTRS[b*5+2] + animRot[b];
+    const sx  = bindTRS[b*5+3], sy  = bindTRS[b*5+4];
+    mat3FromTRS(_boneLocal, tx, ty, rot, sx, sy);
+    const par = BONE_PARENT[b];
+    if (par === -1) {
+      _boneWorld_frames[b].set(_boneLocal);
+    } else {
+      mat3Mul(_boneWorld_frames[b], _boneWorld_frames[par], _boneLocal);
+    }
+    // skinMat = world * invRest
+    mat3Mul(_boneScratch, _boneWorld_frames[b], invRest.subarray(b*9, b*9+9));
+    skinMats.set(_boneScratch, b*9);
+  }
+  return skinMats;
+}
+
+// ============================================================
+// SPEC §7 — NAIVE CPU deformation (HOT PATH — commented)
+// Called every frame per puppet per part.
+// Allocates new Float32Array per part per frame (the anti-pattern under test).
+// ============================================================
+function deformAndUploadPart(puppet, partIdx, skinMats, morphWeights, puppetIdx, t) {
+  const vBase = partIdx * VERTS_PER_PART;
+  const { restPos, uvs, boneIdx, boneWt, morph, modelMat } = puppet;
+  const [wb, wk, wl] = morphWeights;
+
+  // HOT PATH START ─────────────────────────────────────────────────────────────
+  // §7 req 3: allocate a fresh Float32Array every frame per part (mirrors Stretchy Studio)
+  const data = new Float32Array(VERTS_PER_PART * STRIDE_NAIVE_F); // NEW ALLOC every frame
+
+  for (let v = 0; v < VERTS_PER_PART; v++) {
+    const vi = vBase + v;
+
+    // §7 req 2: CPU morph blend (morph-before-skin, spec §0 decision 8)
+    let px = restPos[vi*2+0]
+           + wb * morph[0][vi*2+0]
+           + wk * morph[1][vi*2+0]
+           + wl * morph[2][vi*2+0];
+    let py = restPos[vi*2+1]
+           + wb * morph[0][vi*2+1]
+           + wk * morph[1][vi*2+1]
+           + wl * morph[2][vi*2+1];
+
+    // §7 req 2: CPU 4-influence LBS
+    let wx = 0, wy = 0;
+    for (let inf = 0; inf < INFLUENCES; inf++) {
+      const w = boneWt[vi*4+inf];
+      if (w === 0) continue;
+      const bi = Math.min(boneIdx[vi*4+inf] | 0, 7);
+      const m = skinMats;
+      const mb = bi * 9;
+      // mat3 transform point (column-major)
+      wx += w * (m[mb+0]*px + m[mb+3]*py + m[mb+6]);
+      wy += w * (m[mb+1]*px + m[mb+4]*py + m[mb+7]);
+    }
+
+    // Apply model mat (puppet placement) to bring to world/NDC space
+    // (model is already in NDC-ish coordinates)
+    const mm = modelMat;
+    const fx = mm[0]*wx + mm[3]*wy + mm[6];
+    const fy = mm[1]*wx + mm[4]*wy + mm[7];
+
+    const di = v * STRIDE_NAIVE_F;
+    data[di+0] = fx;
+    data[di+1] = fy;
+    data[di+2] = uvs[vi*2+0];
+    data[di+3] = uvs[vi*2+1];
+  }
+  // HOT PATH END ────────────────────────────────────────────────────────────────
+
+  // §7 req 3: full bufferData re-upload every frame (DYNAMIC_DRAW)
+  const slot = puppetIdx * PARTS_PER_PUPPET + partIdx;
+  gl.bindBuffer(gl.ARRAY_BUFFER, partVBOs[slot]);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW); // full re-upload of fresh array
+}
+
+// ============================================================
+// Main state
+// ============================================================
+let N = 10;
+let puppets = [];
+let t0 = 0;
+
+// HUD sliding window (spec: avg ms/frame over a window)
+const HUD_WINDOW = 60;
+const frameTimes = new Float64Array(HUD_WINDOW);
+let frameIdx = 0;
+let frameCount = 0;
+let drawCallsLastFrame = 0;
+
+function buildScene(newN) {
+  N = Math.max(1, Math.min(MAX_N, newN | 0));
+  document.getElementById('n-input').value = N;
+  const gridCols = Math.ceil(Math.sqrt(N));
+  puppets = buildAllPuppets(N, gridCols);
+  initGpuResources(N, puppets);
+  // Reset HUD window so stale measurements from old N don't bleed in
+  frameTimes.fill(0);
+  frameIdx = 0;
+  frameCount = 0;
+}
+
+function setN(newN) {
+  buildScene(newN);
+}
+
+// ============================================================
+// Render loop
+// ============================================================
+function frame(now) {
+  requestAnimationFrame(frame);
+
+  const t = (now - t0) / 1000;
+
+  const frameStart = performance.now();
+
+  // Resize canvas if needed
+  if (canvas.width !== window.innerWidth || canvas.height !== window.innerHeight) {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+
+  gl.clearColor(0.07, 0.07, 0.12, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  // Set up program + shared uniforms
+  gl.useProgram(prog);
+  gl.uniform1i(u_atlas, 0);  // atlas bound once before loop
+  gl.uniform1f(u_alpha, 1.0);
+  gl.uniformMatrix3fv(u_view, false, VIEW_MAT);
+  gl.uniformMatrix3fv(u_proj, false, PROJ_MAT);
+
+  let drawCalls = 0;
+
+  // ── NAIVE DRAW LOOP (HOT PATH) ─────────────────────────────────────────────
+  // §7: 6N draw calls per frame (one per part per puppet)
+  // §7: CPU deform + new Float32Array + bufferData per part per frame
+  for (let i = 0; i < N; i++) {
+    const puppet = puppets[i];
+
+    // §1.3 animation: morph weights + bone skin mats (CPU, same math as GPU path)
+    const morphWeights = computeMorphWeights(t, puppet.phase);
+    const skinMats = computeBoneSkinMats(puppet, t); // allocates Float32Array (per spec §7 commentary)
+
+    for (let p = 0; p < PARTS_PER_PUPPET; p++) {
+      // CPU deform + fresh alloc + bufferData (the NAIVE anti-pattern)
+      deformAndUploadPart(puppet, p, skinMats, morphWeights, i, t);
+
+      // Draw this part
+      const slot = i * PARTS_PER_PUPPET + p;
+      gl.bindVertexArray(partVAOs[slot]);
+      gl.drawElements(gl.TRIANGLES, INDICES_PER_PART, gl.UNSIGNED_SHORT, 0);
+      drawCalls++;
+    }
+  }
+  // ── END NAIVE DRAW LOOP ────────────────────────────────────────────────────
+
+  gl.bindVertexArray(null);
+
+  drawCallsLastFrame = drawCalls;
+
+  const frameMs = performance.now() - frameStart;
+
+  // HUD sliding window — ring buffer of last 60 frame times
+  frameTimes[frameIdx % HUD_WINDOW] = frameMs;
+  frameIdx++;
+  frameCount++;
+
+  // Compute avg over the filled portion of the ring (up to HUD_WINDOW entries)
+  const windowSize = Math.min(frameCount, HUD_WINDOW);
+  let sum = 0;
+  for (let k = 0; k < windowSize; k++) {
+    // Walk backwards from the most-recent slot so partial windows are correct
+    sum += frameTimes[(frameIdx - 1 - k + HUD_WINDOW * 1024) % HUD_WINDOW];
+  }
+  const avgMs = sum / windowSize;
+  const fps = avgMs > 0 ? (1000 / avgMs).toFixed(1) : '---';
+
+  // Alloc estimate: per frame = N * 6 * (VERTS_PER_PART * 4 * 4 bytes) for data arrays
+  // + N * (8*9*4) for skinMats scratch
+  const allocPerFrame = N * PARTS_PER_PUPPET * VERTS_PER_PART * STRIDE_NAIVE_F * 4
+                       + N * BONES_PER_PUPPET * 9 * 4;
+
+  document.getElementById('hud').textContent =
+    `NAIVE HARNESS (spec §7)\n` +
+    `N puppets:      ${N}\n` +
+    `Avg ms/frame:   ${avgMs.toFixed(2)} ms\n` +
+    `FPS:            ${fps}\n` +
+    `Draw calls:     ${drawCalls}  (6×N = ${6*N})\n` +
+    `alloc/frame:    ~${(allocPerFrame/1024).toFixed(1)} KB  (non-zero, GC pressure)\n` +
+    `[new F32Array/frame: ${N * PARTS_PER_PUPPET}  (N×6)]`;
+}
+
+// Init
+buildScene(N);
+gl.viewport(0, 0, canvas.width, canvas.height);
+t0 = performance.now();
+requestAnimationFrame(frame);
+
+window.addEventListener('resize', () => {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+});
+</script>
+</body>
+</html>

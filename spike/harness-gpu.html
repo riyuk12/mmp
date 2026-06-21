@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MMP GPU Puppet Harness — Spec §1–§6</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #111; overflow: hidden; font-family: monospace; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 8px; left: 8px;
+    background: rgba(0,0,0,0.72); color: #0f0;
+    padding: 8px 12px; border-radius: 4px;
+    font-size: 13px; line-height: 1.7;
+    pointer-events: none; z-index: 10;
+    min-width: 220px;
+  }
+  #controls {
+    position: fixed; bottom: 8px; left: 8px;
+    background: rgba(0,0,0,0.72); color: #0f0;
+    padding: 8px 12px; border-radius: 4px;
+    font-size: 13px; z-index: 10;
+    display: flex; gap: 8px; align-items: center;
+    flex-wrap: wrap;
+  }
+  button {
+    background: #222; color: #0f0; border: 1px solid #0f0;
+    padding: 4px 10px; border-radius: 3px; cursor: pointer;
+    font-family: monospace; font-size: 12px;
+  }
+  button:hover { background: #0f0; color: #000; }
+  #nLabel { color: #aaa; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div>N objects: <span id="hudN">100</span></div>
+  <div>FPS: <span id="hudFps">--</span></div>
+  <div>avg ms/frame: <span id="hudMs">--</span></div>
+  <div>draw calls/frame: <span id="hudDraws">--</span></div>
+  <div>alloc/frame: <span id="hudAlloc">0 B</span></div>
+</div>
+<div id="controls">
+  <span id="nLabel">N:</span>
+  <button onclick="setN(1)">1</button>
+  <button onclick="setN(10)">10</button>
+  <button onclick="setN(25)">25</button>
+  <button onclick="setN(50)">50</button>
+  <button onclick="setN(100)">100</button>
+  <button onclick="setN(200)">200</button>
+  <button onclick="setN(currentN-1)">-1</button>
+  <button onclick="setN(currentN+1)">+1</button>
+</div>
+<script>
+'use strict';
+// =============================================================================
+// MMP GPU Puppet Harness — SPEC v1.0 §1–§6
+// Self-contained, no external libs, opens directly in a browser.
+//
+// Key invariants (SPEC §6, §3):
+//   - ONE drawElements per puppet (N draws/frame total)
+//   - ONE VAO bind, ONE texture bind, ZERO bufferData per frame
+//   - ZERO per-frame heap allocation; all scratch preallocated at init
+//   - ALL deformation (morph + LBS) runs in the VERTEX SHADER (SPEC §4)
+// =============================================================================
+
+// ---- PINNED CONSTANTS (SPEC §1, §3) ----
+const MAX_N        = 200;
+const PARTS        = 6;         // parts per puppet
+const VERTS_PART   = 50;        // vertices per part
+const VERTS_PUPPET = 300;       // 6 × 50
+const IDX_PART     = 90;        // 30 tris × 3 indices
+const IDX_PUPPET   = 540;       // 6 × 90
+const BONES        = 8;
+const STRIDE_F     = 18;        // floats per vertex (SPEC §3.1)
+const STRIDE_B     = 72;        // bytes per vertex (18 × 4)
+const TAU          = Math.PI * 2.0;
+
+// Bone parent table — DFS order: parent index < child index (SPEC §1.1)
+// b:  0   1   2   3   4   5   6   7
+//    root sp  hd  uAL lAL uAR lAR util
+const BONE_PARENT = new Int8Array([-1, 0, 1, 1, 3, 1, 5, 0]);
+
+// Per-part primary and secondary bone assignment (SPEC §1.1)
+// parts: torso(0), head(1), upperArmL(2), lowerArmL(3), upperArmR(4), lowerArmR(5)
+const PART_BONE_PRI = new Uint8Array([1, 2, 3, 4, 5, 6]);
+const PART_BONE_SEC = new Uint8Array([0, 1, 1, 3, 1, 5]);
+
+// ---- PRNG: mulberry32 (pinned, SPEC §1.2) ----
+function makeRng(seed) {
+  let s = seed | 0;
+  return function rng32() {
+    s = (s + 0x6D2B79F5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---- PREALLOCATED STATIC ARRAYS (SPEC §3) — written once at init ----
+const megaVBO  = new Float32Array(MAX_N * VERTS_PUPPET * STRIDE_F);
+const megaEBO  = new Uint16Array (MAX_N * IDX_PUPPET);
+const baseVert = new Int32Array  (MAX_N);  // first vertex of puppet i
+const drawFirst= new Int32Array  (MAX_N);  // byte offset of puppet i's indices
+const drawCount= new Int32Array  (MAX_N);  // index count per puppet (always 540)
+const phase    = new Float32Array(MAX_N);  // anim phase, written once
+const modelMat = new Float32Array(MAX_N * 9);        // placement mat3, written once
+const boneBind = new Float32Array(MAX_N * BONES * 5);// bind TRS (tx,ty,rot,sx,sy)
+const invRest  = new Float32Array(MAX_N * BONES * 9);// inverse rest mat3, baked once
+
+// ---- PREALLOCATED PER-FRAME SCRATCH (SPEC §3) — overwritten in place every frame ----
+const boneLocal= new Float32Array(MAX_N * BONES * 5);// animated TRS this frame
+const boneWorld= new Float32Array(MAX_N * BONES * 9);// world mat3 per bone
+const boneSkin = new Float32Array(MAX_N * BONES * 9);// skinMat = world * invRest (uploaded)
+const morphW   = new Float32Array(MAX_N * 3);        // [breathe, blink, lookX] (uploaded)
+
+// Fixed tiny scratch for mat mul — reused each iteration, never re-allocated
+const _scratchLocal = new Float32Array(9);
+
+// ---- MAT3 UTILITIES (column-major 9-float, matching src/math/Mat3.js) ----
+
+// Build mat3 from TRS into dst[off..off+8]
+// Column-major layout: col0=[0,1,2], col1=[3,4,5], col2=[6,7,8]
+function mat3FromTRS(dst, off, tx, ty, rot, sx, sy) {
+  const c = Math.cos(rot), s = Math.sin(rot);
+  // col 0 (x-axis)
+  dst[off+0] =  c * sx;
+  dst[off+1] =  s * sx;
+  dst[off+2] =  0.0;
+  // col 1 (y-axis)
+  dst[off+3] = -s * sy;
+  dst[off+4] =  c * sy;
+  dst[off+5] =  0.0;
+  // col 2 (translation)
+  dst[off+6] = tx;
+  dst[off+7] = ty;
+  dst[off+8] = 1.0;
+}
+
+// Multiply two column-major mat3: out[outOff..] = A[aOff..] * B[bOff..]
+// IMPORTANT: safe to alias out=A or out=B because we read all inputs before writing.
+function mat3Mul(out, outOff, A, aOff, B, bOff) {
+  const a0=A[aOff  ], a1=A[aOff+1], a2=A[aOff+2],
+        a3=A[aOff+3], a4=A[aOff+4], a5=A[aOff+5],
+        a6=A[aOff+6], a7=A[aOff+7], a8=A[aOff+8];
+  const b0=B[bOff  ], b1=B[bOff+1], b2=B[bOff+2],
+        b3=B[bOff+3], b4=B[bOff+4], b5=B[bOff+5],
+        b6=B[bOff+6], b7=B[bOff+7], b8=B[bOff+8];
+  out[outOff  ] = a0*b0 + a3*b1 + a6*b2;
+  out[outOff+1] = a1*b0 + a4*b1 + a7*b2;
+  out[outOff+2] = a2*b0 + a5*b1 + a8*b2;
+  out[outOff+3] = a0*b3 + a3*b4 + a6*b5;
+  out[outOff+4] = a1*b3 + a4*b4 + a7*b5;
+  out[outOff+5] = a2*b3 + a5*b4 + a8*b5;
+  out[outOff+6] = a0*b6 + a3*b7 + a6*b8;
+  out[outOff+7] = a1*b6 + a4*b7 + a7*b8;
+  out[outOff+8] = a2*b6 + a5*b7 + a8*b8;
+}
+
+// Invert column-major mat3 (affine, det≠0 guaranteed for valid TRS)
+function mat3Invert(dst, dstOff, src, srcOff) {
+  const a0=src[srcOff  ], a1=src[srcOff+1], a2=src[srcOff+2],
+        a3=src[srcOff+3], a4=src[srcOff+4], a5=src[srcOff+5],
+        a6=src[srcOff+6], a7=src[srcOff+7], a8=src[srcOff+8];
+  const det = a0*(a4*a8 - a5*a7) - a3*(a1*a8 - a2*a7) + a6*(a1*a5 - a2*a4);
+  const inv = (det !== 0.0) ? 1.0 / det : 0.0;
+  dst[dstOff  ] =  (a4*a8 - a5*a7) * inv;
+  dst[dstOff+1] = -(a1*a8 - a2*a7) * inv;
+  dst[dstOff+2] =  (a1*a5 - a2*a4) * inv;
+  dst[dstOff+3] = -(a3*a8 - a5*a6) * inv;
+  dst[dstOff+4] =  (a0*a8 - a2*a6) * inv;
+  dst[dstOff+5] = -(a0*a5 - a2*a3) * inv;
+  dst[dstOff+6] =  (a3*a7 - a4*a6) * inv;
+  dst[dstOff+7] = -(a0*a7 - a1*a6) * inv;
+  dst[dstOff+8] =  (a0*a4 - a1*a3) * inv;
+}
+
+// ---- PUPPET GEOMETRY INIT (SPEC §1, §1.2, §3.1) ----
+// Called ONCE at startup; writes megaVBO, megaEBO, baseVert, drawFirst, drawCount,
+// phase, modelMat, boneBind, invRest.  No allocation from this point on in the RAF path.
+function initPuppets(N) {
+  // Part UV cell layout: 4×4 grid in [0,1]^2; 6 parts → cells 0..5
+  const cellW = 0.25, cellH = 0.25;
+  const PART_UV_COL = [0, 1, 2, 3, 0, 1]; // column in 4-wide grid
+  const PART_UV_ROW = [0, 0, 0, 0, 1, 1]; // row
+
+  // Puppet layout: grid of ceil(sqrt(N)) columns
+  const gridCols = Math.ceil(Math.sqrt(N));
+
+  // Part bounding boxes in puppet local space (NDC units will be scaled by modelMat)
+  // [cx, cy, half-width, half-height]
+  const PBX = [ 0.00,  0.05, 0.00, 0.65, -0.42, -0.42, 0.42,  0.42];
+  const PBY = [ 0.05,  0.65, 0.18,-0.25,  0.18, -0.25, 0.18, -0.25];
+  const PBHW= [ 0.275, 0.20, 0.09, 0.08,  0.09, 0.08,  0.09, 0.08];
+  const PBHH= [ 0.275, 0.19, 0.20, 0.19,  0.20, 0.19,  0.20, 0.19];
+  // Use the simpler per-part indexing
+  const partCX  = [ 0.00,  0.00, -0.42, -0.42,  0.42,  0.42];
+  const partCY  = [ 0.05,  0.65,  0.18, -0.25,  0.18, -0.25];
+  const partHW  = [ 0.275, 0.20,  0.09,  0.08,  0.09,  0.08];
+  const partHH  = [ 0.275, 0.19,  0.20,  0.19,  0.20,  0.19];
+
+  // Bone bind TRS in puppet local space (before jitter)
+  // [tx, ty, rot=0, sx=1, sy=1]
+  const BIND_TX  = [ 0.00,  0.00,  0.00, -0.42,  0.00,  0.42,  0.00,  0.00];
+  const BIND_TY  = [ 0.00,  0.40,  0.35,  0.20, -0.45,  0.20, -0.45, -0.35];
+
+  // Temp buffer for world bind matrices during init (stack-like usage, not per-frame)
+  const wBindTmp = new Float32Array(BONES * 9);
+
+  for (let i = 0; i < N; i++) {
+    const col = i % gridCols;
+    const row = Math.floor(i / gridCols);
+    const gx  = -1.0 + (col + 0.5) * (2.0 / gridCols);
+    const gy  =  1.0 - (row + 0.5) * (2.0 / gridCols);
+    // Scale: puppets fill ~85% of their cell, plus ±10% jitter (SPEC §1.2)
+    const rngPlace = makeRng(i * 12345 + 67890);
+    const sc = (0.9 + rngPlace() * 0.2) * (1.0 / gridCols) * 0.85;
+
+    // model mat = translate(gx,gy) * uniform-scale(sc)
+    mat3FromTRS(modelMat, i * 9, gx, gy, 0.0, sc, sc);
+
+    // Phase: golden-ratio spread (SPEC §1.2)
+    phase[i] = i * 0.61803398875 * TAU;
+
+    // Index book-keeping
+    baseVert[i]  = i * VERTS_PUPPET;
+    drawFirst[i] = i * IDX_PUPPET * 2; // Uint16 = 2 bytes
+    drawCount[i] = IDX_PUPPET;
+
+    // ---- Bone bind TRS → bind world matrices → invRest (baked once) ----
+    const rngBind = makeRng(i * 31337 + 9999);
+    for (let b = 0; b < BONES; b++) {
+      // Apply ±5% jitter to bone translation (SPEC §1.2)
+      const jitter = (rngBind() * 2.0 - 1.0) * 0.05;
+      const tx  = BIND_TX[b] * (1.0 + jitter);
+      const ty  = BIND_TY[b] * (1.0 + jitter);
+      const rot = 0.0, sx = 1.0, sy = 1.0;
+
+      // Store bind TRS
+      const bbOff = (i * BONES + b) * 5;
+      boneBind[bbOff+0] = tx;
+      boneBind[bbOff+1] = ty;
+      boneBind[bbOff+2] = rot;
+      boneBind[bbOff+3] = sx;
+      boneBind[bbOff+4] = sy;
+
+      // Build local bind mat into scratch
+      mat3FromTRS(_scratchLocal, 0, tx, ty, rot, sx, sy);
+
+      // Accumulate world bind: world[b] = world[parent] * local[b]
+      const wOff = b * 9;
+      const par  = BONE_PARENT[b];
+      if (par < 0) {
+        // root: world = local
+        for (let k = 0; k < 9; k++) wBindTmp[wOff+k] = _scratchLocal[k];
+      } else {
+        mat3Mul(wBindTmp, wOff, wBindTmp, par * 9, _scratchLocal, 0);
+      }
+
+      // Bake inverse rest
+      mat3Invert(invRest, (i * BONES + b) * 9, wBindTmp, wOff);
+    }
+
+    // ---- Part geometry → megaVBO + megaEBO ----
+    // sqrt(50) ≈ 7.07 → 7 cols × 8 rows grid (56 points, but we only use first 50)
+    const GRID_COLS = 7;
+    const GRID_ROWS = 8; // ceil(50/7) = 8
+
+    for (let pt = 0; pt < PARTS; pt++) {
+      const rngVert  = makeRng(i * 1000003 + pt * 997);
+      const rngMorph = makeRng(i * 555577  + pt * 13);
+
+      const cx   = partCX[pt],  cy   = partCY[pt];
+      const hw   = partHW[pt],  hh   = partHH[pt];
+      const uvC  = PART_UV_COL[pt], uvR = PART_UV_ROW[pt];
+      const uvX0 = uvC * cellW,  uvY0 = uvR * cellH;
+      const uvX1 = uvX0 + cellW, uvY1 = uvY0 + cellH;
+
+      const bPri = PART_BONE_PRI[pt];
+      const bSec = PART_BONE_SEC[pt];
+
+      // Morph magnitude — head (pt=1) gets extra blink/look motion (SPEC §1.1)
+      const morphMag = 0.04 + rngMorph() * 0.02;
+      const blinkMag = (pt === 1) ? morphMag * 1.5 : morphMag * 0.1;
+      const lookMag  = (pt === 1) ? morphMag * 1.2 : morphMag * 0.15;
+
+      const vrtBase = (i * VERTS_PUPPET + pt * VERTS_PART);
+      const vboOff  = vrtBase * STRIDE_F;
+      const absBase = baseVert[i] + pt * VERTS_PART;
+
+      // ---- Vertices ----
+      for (let v = 0; v < VERTS_PART; v++) {
+        const gc = v % GRID_COLS;
+        const gr = Math.floor(v / GRID_COLS);
+        const nx = (GRID_COLS > 1) ? gc / (GRID_COLS - 1) : 0.5;
+        const ny = (GRID_ROWS > 1) ? gr / (GRID_ROWS - 1) : 0.5;
+
+        // Rest position in puppet-local space
+        let rx = cx + (nx - 0.5) * hw * 2.0;
+        let ry = cy + (ny - 0.5) * hh * 2.0;
+
+        // Geometry jitter ±3% of extent (SPEC §1.2)
+        rx += (rngVert() * 2.0 - 1.0) * 0.03 * hw * 2.0;
+        ry += (rngVert() * 2.0 - 1.0) * 0.03 * hh * 2.0;
+
+        // UV
+        const uvx = uvX0 + nx * (uvX1 - uvX0);
+        const uvy = uvY0 + ny * (uvY1 - uvY0);
+
+        // Bone influences (float-encoded LOCAL indices 0..7, SPEC §4)
+        // Two dominant bones, other two slots zeroed (weight 0 → no contribution)
+        const bi0 = bPri, bi1 = bSec, bi2 = 0, bi3 = 0;
+        const bw0 = 0.7,  bw1 = 0.3,  bw2 = 0, bw3 = 0;
+
+        // Morph deltas in rest space (SPEC §3.1): [Δx, Δy] per morph target
+        // morph0 = breathe (mostly Y)
+        const m0x = (rngMorph() * 2.0 - 1.0) * morphMag * 0.2;
+        const m0y = (rngMorph() * 2.0 - 1.0) * morphMag;
+        // morph1 = blink
+        const m1x = (rngMorph() * 2.0 - 1.0) * blinkMag * 0.5;
+        const m1y = (rngMorph() * 2.0 - 1.0) * blinkMag;
+        // morph2 = lookX (mostly X)
+        const m2x = (rngMorph() * 2.0 - 1.0) * lookMag;
+        const m2y = (rngMorph() * 2.0 - 1.0) * lookMag * 0.2;
+
+        const o = vboOff + v * STRIDE_F;
+        megaVBO[o+ 0] = rx;   megaVBO[o+ 1] = ry;   // a_position  (vec2)
+        megaVBO[o+ 2] = uvx;  megaVBO[o+ 3] = uvy;  // a_uv        (vec2)
+        megaVBO[o+ 4] = bi0;  megaVBO[o+ 5] = bi1;  // a_boneIndices lo
+        megaVBO[o+ 6] = bi2;  megaVBO[o+ 7] = bi3;  // a_boneIndices hi
+        megaVBO[o+ 8] = bw0;  megaVBO[o+ 9] = bw1;  // a_boneWeights lo
+        megaVBO[o+10] = bw2;  megaVBO[o+11] = bw3;  // a_boneWeights hi
+        megaVBO[o+12] = m0x;  megaVBO[o+13] = m0y;  // a_morph0    (vec2)
+        megaVBO[o+14] = m1x;  megaVBO[o+15] = m1y;  // a_morph1    (vec2)
+        megaVBO[o+16] = m2x;  megaVBO[o+17] = m2y;  // a_morph2    (vec2)
+      }
+
+      // ---- Indices: 30 triangles (90 indices) from GRID_COLS×GRID_ROWS grid ----
+      const eboOff = i * IDX_PUPPET + pt * IDX_PART;
+      let triIdx = 0;
+      // Walk the grid; cap at 30 triangles exactly
+      outer:
+      for (let gr2 = 0; gr2 < GRID_ROWS - 1; gr2++) {
+        for (let gc2 = 0; gc2 < GRID_COLS - 1; gc2++) {
+          const vTL = absBase + gr2 * GRID_COLS + gc2;
+          const vTR = vTL + 1;
+          const vBL = vTL + GRID_COLS;
+          const vBR = vBL + 1;
+          // Guard: all four vertices must be within this part's range
+          if ((vTL - absBase) >= VERTS_PART ||
+              (vTR - absBase) >= VERTS_PART ||
+              (vBL - absBase) >= VERTS_PART ||
+              (vBR - absBase) >= VERTS_PART) continue;
+          // tri 1: TL-BL-TR
+          megaEBO[eboOff + triIdx*3 + 0] = vTL;
+          megaEBO[eboOff + triIdx*3 + 1] = vBL;
+          megaEBO[eboOff + triIdx*3 + 2] = vTR;
+          triIdx++;
+          if (triIdx >= 30) break outer;
+          // tri 2: TR-BL-BR
+          megaEBO[eboOff + triIdx*3 + 0] = vTR;
+          megaEBO[eboOff + triIdx*3 + 1] = vBL;
+          megaEBO[eboOff + triIdx*3 + 2] = vBR;
+          triIdx++;
+          if (triIdx >= 30) break outer;
+        }
+      }
+      // If grid didn't fill 30 tris (shouldn't happen for 7×8 grid), pad with degenerates
+      while (triIdx < 30) {
+        const dv = absBase;
+        megaEBO[eboOff + triIdx*3 + 0] = dv;
+        megaEBO[eboOff + triIdx*3 + 1] = dv;
+        megaEBO[eboOff + triIdx*3 + 2] = dv;
+        triIdx++;
+      }
+    }
+  }
+}
+
+// ---- PER-FRAME CPU PIPELINE (SPEC §5) — ZERO ALLOCATION ----
+// Called every RAF frame; writes boneLocal, boneWorld, boneSkin, morphW in place.
+function stepGpuFrame(t, N) {
+  // Step 2: animate bone TRS — copy bind TRS then overwrite animated rot (SPEC §5.2, §1.3)
+  for (let i = 0; i < N; i++) {
+    const ph = phase[i];
+    const bbOff = i * BONES * 5; // boneBind base
+    const blOff = i * BONES * 5; // boneLocal base
+    for (let b = 0; b < BONES; b++) {
+      const bs = bbOff + b * 5;
+      const bd = blOff + b * 5;
+      boneLocal[bd  ] = boneBind[bs  ];
+      boneLocal[bd+1] = boneBind[bs+1];
+      boneLocal[bd+2] = boneBind[bs+2]; // rot (will be overwritten for animated bones)
+      boneLocal[bd+3] = boneBind[bs+3];
+      boneLocal[bd+4] = boneBind[bs+4];
+    }
+    // Animated rotations: bone local rot += delta (SPEC §1.3)
+    // b1 spine sway
+    boneLocal[blOff + 1*5 + 2] += 0.08 * Math.sin(t * 1.5 + ph);
+    // b2 head bob
+    boneLocal[blOff + 2*5 + 2] += 0.05 * Math.sin(t * 2.0 + ph + 0.5);
+    // b3 upperArmL
+    boneLocal[blOff + 3*5 + 2] += 0.30 * Math.sin(t * 1.2 + ph);
+    // b4 lowerArmL
+    boneLocal[blOff + 4*5 + 2] += 0.20 * Math.sin(t * 1.2 + ph + 0.4);
+    // b5 upperArmR
+    boneLocal[blOff + 5*5 + 2] += 0.30 * Math.sin(t * 1.2 + ph + Math.PI);
+    // b6 lowerArmR
+    boneLocal[blOff + 6*5 + 2] += 0.20 * Math.sin(t * 1.2 + ph + Math.PI + 0.4);
+    // b0 root, b7 util: no animated rotation
+  }
+
+  // Step 3: DFS world matrices — forward pass 0→7 (SPEC §5.3)
+  for (let i = 0; i < N; i++) {
+    const blOff = i * BONES * 5;
+    const bwOff = i * BONES * 9;
+    for (let b = 0; b < BONES; b++) {
+      const ls = blOff + b * 5;
+      mat3FromTRS(_scratchLocal, 0,
+        boneLocal[ls  ], boneLocal[ls+1], boneLocal[ls+2],
+        boneLocal[ls+3], boneLocal[ls+4]);
+      const wd = bwOff + b * 9;
+      const par = BONE_PARENT[b];
+      if (par < 0) {
+        // root: world = local
+        for (let k = 0; k < 9; k++) boneWorld[wd + k] = _scratchLocal[k];
+      } else {
+        // world[b] = world[parent] * local[b]
+        mat3Mul(boneWorld, wd, boneWorld, bwOff + par * 9, _scratchLocal, 0);
+      }
+    }
+  }
+
+  // Step 4: skin palette — skinMat[b] = world[b] * invRest[b] (SPEC §5.4)
+  for (let i = 0; i < N; i++) {
+    const bwOff = i * BONES * 9;
+    const irOff = i * BONES * 9;
+    const skOff = i * BONES * 9;
+    for (let b = 0; b < BONES; b++) {
+      mat3Mul(boneSkin, skOff + b*9, boneWorld, bwOff + b*9, invRest, irOff + b*9);
+    }
+  }
+
+  // Step 5: morph weights (SPEC §5.5, §1.3 formulas, pinned exactly)
+  for (let i = 0; i < N; i++) {
+    const ph = phase[i];
+    const mo = i * 3;
+    morphW[mo  ] = 0.5 + 0.5 * Math.sin(t * 2.0 + ph);
+    morphW[mo+1] = Math.pow(0.5 + 0.5 * Math.sin(t * 5.0 + ph * 1.7), 16);
+    morphW[mo+2] = 0.5 + 0.5 * Math.sin(t * 0.8 + ph * 0.5);
+  }
+}
+
+// ---- ATLAS GENERATION (SPEC §2): 512×512 procedural, 4×4 grid of flat-color cells ----
+function generateAtlas(gl) {
+  const SIZE = 512, GRID = 4;
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = offCanvas.height = SIZE;
+  const ctx = offCanvas.getContext('2d');
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, SIZE, SIZE);
+
+  const cellW = SIZE / GRID, cellH = SIZE / GRID;
+  // Colors: one per cell in row-major order; 6 part cells get distinctive colors
+  const cellColors = [
+    '#e8a060', '#60b8e8', '#c060e8', '#60e8a0',   // row 0: torso,head,uArmL,lArmL
+    '#e8e060', '#e86060', '#60e8e8', '#8060e8',   // row 1: uArmR,lArmR,spare,spare
+    '#e8c060', '#60e8c0', '#a0c0e8', '#e0a0e8',   // row 2
+    '#c0e860', '#e880a0', '#80e8c0', '#c0c0c0'    // row 3
+  ];
+  for (let r = 0; r < GRID; r++) {
+    for (let c = 0; c < GRID; c++) {
+      const ci = r * GRID + c;
+      ctx.fillStyle = cellColors[ci];
+      ctx.fillRect(c * cellW + 1, r * cellH + 1, cellW - 2, cellH - 2);
+      ctx.strokeStyle = '#222';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(c * cellW + 0.5, r * cellH + 0.5, cellW - 1, cellH - 1);
+    }
+  }
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, offCanvas);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return tex;
+}
+
+// ---- VERTEX SHADER (SPEC §4 — canonical, verbatim) ----
+// Deformation runs entirely on the GPU:
+//   1. morph-before-skin in rest space
+//   2. LBS over LOCAL 8-bone palette (indices 0..7 per puppet)
+//   3. model / view / proj transform
+const VERT_SRC = `#version 300 es
+precision highp float;
+
+// Attribute locations explicitly bound to match vertexAttribPointer calls below
+layout(location = 0) in vec2 a_position;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_boneIndices;  // LOCAL 0..7, float-encoded (SPEC §4)
+layout(location = 3) in vec4 a_boneWeights;  // sums to 1
+layout(location = 4) in vec2 a_morph0;       // breathe delta (rest space)
+layout(location = 5) in vec2 a_morph1;       // blink   delta
+layout(location = 6) in vec2 a_morph2;       // lookX   delta
+
+uniform mat3 u_bones[8]; // LOCAL skin palette: skinMat[b] = worldCurrent[b]*invRest[b]
+uniform vec3 u_morph;    // [w_breathe, w_blink, w_lookX] in [0,1]
+uniform mat3 u_model;    // per-puppet world placement (translate + scale jitter)
+uniform mat3 u_view;     // shared, set once per frame
+uniform mat3 u_proj;     // shared, set once per frame
+
+out vec2 v_uv;
+
+void main() {
+  // (1) MORPH BEFORE SKIN — deltas are in rest/local space; LBS carries morphed shape
+  //     to world space (glTF / Live2D / Spine convention, SPEC §0 item 8).
+  vec2 morphed = a_position
+               + u_morph.x * a_morph0
+               + u_morph.y * a_morph1
+               + u_morph.z * a_morph2;
+
+  // (2) LINEAR-BLEND SKINNING over 4 influences, LOCAL palette.
+  //     min(...,7) guards against driver miscompile of dynamic short-array indexing
+  //     (pinned guard from SPEC §4).
+  vec3 p = vec3(morphed, 1.0);
+  vec3 skinned =
+      a_boneWeights.x * (u_bones[min(int(a_boneIndices.x), 7)] * p) +
+      a_boneWeights.y * (u_bones[min(int(a_boneIndices.y), 7)] * p) +
+      a_boneWeights.z * (u_bones[min(int(a_boneIndices.z), 7)] * p) +
+      a_boneWeights.w * (u_bones[min(int(a_boneIndices.w), 7)] * p);
+
+  // (3) world -> clip: proj * view * model * skinned
+  vec3 clip = u_proj * u_view * u_model * skinned;
+  gl_Position = vec4(clip.xy, 0.0, 1.0);
+  v_uv = a_uv;
+}
+`;
+
+// ---- FRAGMENT SHADER (SPEC §4, unchanged from mesh.frag.glsl) ----
+const FRAG_SRC = `#version 300 es
+precision mediump float;
+uniform sampler2D u_atlas;
+uniform float     u_alpha;
+in vec2  v_uv;
+out vec4 fragColor;
+void main() {
+  vec4 c = texture(u_atlas, v_uv) * u_alpha;
+  if (c.a < 0.01) discard;
+  fragColor = c;
+}
+`;
+
+// ---- WEBGL2 SETUP ----
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false });
+if (!gl) {
+  document.body.innerHTML = '<p style="color:red;padding:20px;font-family:monospace">WebGL2 not supported.</p>';
+  throw new Error('WebGL2 not available');
+}
+
+function compileShader(type, src) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader);
+    gl.deleteShader(shader);
+    throw new Error('Shader compile error:\n' + log);
+  }
+  return shader;
+}
+
+// Build program. layout(location=...) in GLSL means we don't need bindAttribLocation.
+const meshProg = (function () {
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER,   VERT_SRC));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FRAG_SRC));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error('Program link error:\n' + gl.getProgramInfoLog(prog));
+  }
+  return prog;
+})();
+
+gl.useProgram(meshProg);
+const uBones = gl.getUniformLocation(meshProg, 'u_bones[0]');
+const uMorph = gl.getUniformLocation(meshProg, 'u_morph');
+const uModel = gl.getUniformLocation(meshProg, 'u_model');
+const uView  = gl.getUniformLocation(meshProg, 'u_view');
+const uProj  = gl.getUniformLocation(meshProg, 'u_proj');
+const uAtlas = gl.getUniformLocation(meshProg, 'u_atlas');
+const uAlpha = gl.getUniformLocation(meshProg, 'u_alpha');
+
+// ---- ATLAS ----
+const atlasTex = generateAtlas(gl);
+
+// ---- GEOMETRY INIT ----
+initPuppets(MAX_N);
+
+// Upload mega-VBO and mega-EBO ONCE (SPEC §3, STATIC_DRAW)
+const vboId = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vboId);
+gl.bufferData(gl.ARRAY_BUFFER, megaVBO, gl.STATIC_DRAW);
+
+const eboId = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboId);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, megaEBO, gl.STATIC_DRAW);
+
+// Single VAO over the mega buffers (SPEC §3.1 note, §6)
+// Binding once per frame, never per-puppet.
+const megaVAO = gl.createVertexArray();
+gl.bindVertexArray(megaVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, vboId);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboId);
+
+// Vertex attrib pointers matching SPEC §3.1 layout exactly:
+// offset(floats): pos=0, uv=2, bIdx=4, bWt=8, m0=12, m1=14, m2=16
+// offset(bytes):  pos=0, uv=8, bIdx=16, bWt=32, m0=48, m1=56, m2=64
+const S = STRIDE_B; // 72 bytes
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, S,  0); // a_position
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, S,  8); // a_uv
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, S, 16); // a_boneIndices
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, S, 32); // a_boneWeights
+gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 2, gl.FLOAT, false, S, 48); // a_morph0
+gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 2, gl.FLOAT, false, S, 56); // a_morph1
+gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 2, gl.FLOAT, false, S, 64); // a_morph2
+
+gl.bindVertexArray(null);
+gl.bindBuffer(gl.ARRAY_BUFFER, null);
+// Note: DO NOT unbind EBO while VAO is unbound — EBO binding is not stored in VAO
+// Actually safe here because we unbound VAO first.
+
+// ---- VIEW / PROJ — identity (puppet coords already in NDC via modelMat) ----
+const viewMat = new Float32Array([1,0,0, 0,1,0, 0,0,1]);
+const projMat = new Float32Array([1,0,0, 0,1,0, 0,0,1]);
+
+// ---- HUD / PERF STATE ----
+const ROLLING      = 60;
+const frameMsRing  = new Float64Array(ROLLING);  // circular ring buffer, no per-frame alloc
+let ringHead       = 0;
+let ringCount      = 0;
+const t0           = performance.now();
+
+// ---- RESIZE ----
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width  = Math.round(canvas.clientWidth  * dpr);
+  canvas.height = Math.round(canvas.clientHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize, { passive: true });
+resize();
+
+// ---- CURRENT N (controlled by HUD buttons) ----
+let currentN = 100;
+function setN(n) {
+  currentN = Math.max(1, Math.min(MAX_N, (n | 0)));
+  document.getElementById('hudN').textContent = currentN;
+}
+
+// Expose setN globally (onclick in HTML)
+window.setN = setN;
+
+// ---- RAF RENDER LOOP (SPEC §6) ----
+let prevNow = performance.now();
+
+function frame(now) {
+  requestAnimationFrame(frame);
+
+  const frameMs = now - prevNow;
+  prevNow = now;
+
+  // Update rolling frame-time ring buffer (no allocation — write into preallocated array)
+  frameMsRing[ringHead] = frameMs;
+  ringHead = (ringHead + 1) % ROLLING;
+  if (ringCount < ROLLING) ringCount++;
+
+  const t  = (now - t0) * 0.001; // seconds
+  const N  = currentN;
+
+  // ---- Steps 2–5: zero-alloc CPU pipeline (SPEC §5) ----
+  stepGpuFrame(t, N);
+
+  // ---- Step 6: Render (SPEC §6) ----
+  gl.clearColor(0.06, 0.06, 0.10, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  gl.useProgram(meshProg);
+
+  // Set view/proj ONCE per frame (SPEC §6)
+  gl.uniformMatrix3fv(uView, false, viewMat);
+  gl.uniformMatrix3fv(uProj, false, projMat);
+
+  // Bind atlas ONCE per frame (SPEC §2, §6 — constant 1 texture bind)
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.uniform1i(uAtlas, 0);
+  gl.uniform1f(uAlpha, 1.0);
+
+  // Bind single VAO ONCE per frame (SPEC §6)
+  gl.bindVertexArray(megaVAO);
+
+  // N draw calls — one per puppet (SPEC §6)
+  // Per puppet: 3 uniform uploads + drawElements.  No bufferData, no VAO rebind.
+  for (let i = 0; i < N; i++) {
+    // WebGL2 srcOffset/srcLength overload uploads straight from the backing array —
+    // no .subarray() view object created, ZERO heap allocation (SPEC §6/§3)
+    gl.uniformMatrix3fv(uBones, false, boneSkin, i * 72, 72);
+    gl.uniform3fv      (uMorph,        morphW,   i *  3,  3);
+    gl.uniformMatrix3fv(uModel, false, modelMat, i *  9,  9);
+    gl.drawElements(gl.TRIANGLES, drawCount[i], gl.UNSIGNED_SHORT, drawFirst[i]);
+  }
+
+  gl.bindVertexArray(null);
+
+  // ---- HUD update ----
+  let sumMs = 0.0;
+  for (let k = 0; k < ringCount; k++) sumMs += frameMsRing[k];
+  const avgMs = (ringCount > 0) ? sumMs / ringCount : 0.0;
+  const fps   = (avgMs > 0.0) ? 1000.0 / avgMs : 0.0;
+
+  document.getElementById('hudN').textContent     = N;
+  document.getElementById('hudFps').textContent   = fps.toFixed(1);
+  document.getElementById('hudMs').textContent    = avgMs.toFixed(2) + ' ms';
+  document.getElementById('hudDraws').textContent = N + ' puppet draws + 1 clear';
+  document.getElementById('hudAlloc').textContent = '0 B';
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

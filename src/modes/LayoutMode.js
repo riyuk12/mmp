@@ -1,6 +1,7 @@
 import { ProjectState } from '../state/ProjectState.js';
 import { SelectionState } from '../state/SelectionState.js';
 import { ComposeRenderer } from '../ui/ComposeRenderer.js';
+import { EventBus } from '../utils/EventBus.js';
 
 // Phase 1 — Touch target inflation (P008 / 07-implementation-risks.md).
 // All values are in screen pixels (divided by viewport.zoom at draw / hit-test
@@ -38,6 +39,16 @@ export class LayoutMode {
     this._vertexRegionId  = null;
     this._activeVertexIdx = null;
     this._dragState       = null;
+
+    // Keep canvas selection in step with panel/preview selection (single source
+    // of truth = SelectionState) so picking a part in the side panel shows its
+    // transform handles here.
+    EventBus.on('selection:changed', () => {
+      if (SelectionState.regionId !== this._selectedId) {
+        this._selectedId = SelectionState.regionId;
+        this._dragState = null;
+      }
+    });
   }
 
   activate() {
@@ -58,6 +69,20 @@ export class LayoutMode {
 
   drawFrame(ctx) {
     this._renderer.render(ctx, this._viewport);
+    this._drawReferenceGhost(ctx);
+  }
+
+  /** Onion-skin ghost of the assembled-character reference, drawn over the parts
+   *  at reference.opacity so the user can align parts underneath it. */
+  _drawReferenceGhost(ctx) {
+    const ref = ProjectState.project.reference;
+    const bmp = ProjectState.referenceBitmap;
+    if (!ref || !ref.visible || !bmp || ref.opacity <= 0) return;
+    ctx.save();
+    this._viewport.setTransformCtx(ctx);
+    ctx.globalAlpha = ref.opacity;
+    ctx.drawImage(bmp, ref.x, ref.y, ref.width * ref.scale, ref.height * ref.scale);
+    ctx.restore();
   }
 
   drawOverlay(ctx) {

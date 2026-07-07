@@ -138,5 +138,6 @@ export function createProject() {
     animations: [],
     parameters: [],          // [{id,name,min,max,default,value}]
     parameterBindings: [],   // [{parameterId, targets:[{boneId,property,atMin,atMax}]}]
+    reference: null,         // assembly ghost: {dataUrl,width,height,x,y,scale,opacity,visible}
   };
 }

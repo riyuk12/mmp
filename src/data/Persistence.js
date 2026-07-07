@@ -246,6 +246,7 @@ export function installAutoSave() {
   EventBus.on('parameters:changed', scheduleSave);
   EventBus.on('timeline:refresh',   scheduleSave);
   EventBus.on('groups:changed',     scheduleSave);
+  EventBus.on('reference:changed',  scheduleSave);
   window.addEventListener('beforeunload', () => { saveCurrent(); });
   requestPersistentStorage();
 }

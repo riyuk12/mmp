@@ -28,6 +28,7 @@ import { exportProject } from './data/serializer.js';
 import { importProject } from './data/deserializer.js';
 import { applyAutoRig, autoBindAll, applyBreathingIdle, bindRegionToIKChain } from './core/Presets.js';
 import { AutoCut } from './core/AutoCut.js';
+import { RefMatch } from './core/RefMatch.js';
 import { loadExampleCharacter } from './data/exampleCharacter.js';
 import { Tour } from './ui/Tour.js';
 import { SkinHelper } from './core/Skin.js';
@@ -111,8 +112,9 @@ EventBus.on('animate:addKeyframe', () => animateMode.recordKeyframe());
 EventBus.on('animate:pickAnchor', () => { animateMode._anchorEditMode = true; });
 
 // ── Atlas / Project import ───────────────────────────────────────────────────
-const fileAtlasInput   = document.getElementById('file-atlas');
-const fileProjectInput = document.getElementById('file-project');
+const fileAtlasInput     = document.getElementById('file-atlas');
+const fileReferenceInput = document.getElementById('file-reference');
+const fileProjectInput   = document.getElementById('file-project');
 
 document.getElementById('import-btn').addEventListener('click', () => fileAtlasInput.click());
 document.getElementById('onboard-import')?.addEventListener('click', () => fileAtlasInput.click());
@@ -169,6 +171,21 @@ fileAtlasInput.addEventListener('change', async e => {
   await loadAtlasFile(file);
   e.target.value = '';
 });
+
+fileReferenceInput.addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    const bmp = await createImageBitmap(file);
+    await ProjectState.setReference(bmp);
+    toast(`Reference loaded (${bmp.width}×${bmp.height}). Parts ghost through it — try ⚡ Auto-Assemble.`, 'success', 5000);
+  } catch (err) {
+    toast(`Could not read that image: ${err.message}`, 'error');
+  }
+  e.target.value = '';
+});
+
+EventBus.on('reference:changed', () => updateContextualUI());
 
 fileProjectInput.addEventListener('change', async e => {
   const file = e.target.files[0];
@@ -370,6 +387,146 @@ function updateContextualUI() {
   updateStepAttention();
 }
 
+// ── Reference-assisted assembly (Pose mode) ─────────────────────────────────
+
+/** Place a region so its polygon-bbox top-left lands at the matched reference
+ *  spot, resized to the per-part scale the match won at (sheets pack parts at
+ *  different resolutions). Scale is applied about the part's pivot, so the
+ *  translation compensates to pin the bbox corner. */
+function placeRegionAtRefMatch(region, m) {
+  const ref = ProjectState.project.reference;
+  let mnx = Infinity, mny = Infinity;
+  for (const p of region.polygon) { if (p.x < mnx) mnx = p.x; if (p.y < mny) mny = p.y; }
+  ProjectState.initCompositeData(region);
+  const t = region.compositeTransform;
+  const s = (m.gPart ?? (1 / ref.scale)) * ref.scale;
+  t.scaleX = s; t.scaleY = s;
+  const px = t.x + (t.anchorOffsetX ?? 0), py = t.y + (t.anchorOffsetY ?? 0);
+  t.dx = (ref.x + m.refX * ref.scale) - (px + (mnx - px) * s);
+  t.dy = (ref.y + m.refY * ref.scale) - (py + (mny - py) * s);
+}
+
+async function autoAssembleFromReference() {
+  const refBmp = ProjectState.referenceBitmap;
+  const ref = ProjectState.project.reference;
+  if (!refBmp || !ref) { toast('Load a reference image first (🖼 Reference…).', 'error'); return; }
+  const regions = ProjectState.project.regions.filter(r => r.polygon?.length >= 3);
+  if (!regions.length) { toast('No parts to assemble — cut parts in step 1 first.', 'error'); return; }
+
+  const frame = () => new Promise(r => requestAnimationFrame(r));
+  toast('Auto-Assemble: estimating reference scale…', 'info', 300000);
+  await frame(); await frame();
+
+  const mctx = RefMatch.prepare(refBmp, ProjectState.atlasBitmap);
+  const g = RefMatch.estimateScale(mctx, regions);
+
+  // Lock the ghost to the estimated scale (keep its center anchored) so parts
+  // land on the ghost exactly where the user sees it.
+  const cx = ref.x + (ref.width * ref.scale) / 2, cy = ref.y + (ref.height * ref.scale) / 2;
+  ref.scale = 1 / g;
+  ref.x = cx - (ref.width * ref.scale) / 2;
+  ref.y = cy - (ref.height * ref.scale) / 2;
+
+  // Phase 1 — collect top-K candidate positions per part.
+  const all = [];
+  let done = 0;
+  for (const r of regions) {
+    const cands = RefMatch.match(mctx, r, g, { topK: 4 });
+    let mnx = Infinity, mny = Infinity, mxx = -Infinity, mxy = -Infinity;
+    for (const p of r.polygon) { if (p.x < mnx) mnx = p.x; if (p.x > mxx) mxx = p.x; if (p.y < mny) mny = p.y; if (p.y > mxy) mxy = p.y; }
+    all.push({ region: r, cands, w: mxx - mnx, h: mxy - mny });
+    if (++done % 2 === 0) { toast(`Auto-Assemble: matching parts… ${done}/${regions.length}`, 'info', 300000); await frame(); }
+  }
+
+  // Phase 2 — greedy global assignment with an occupancy grid: parts compete
+  // for reference territory, so look-alike parts spread out to distinct spots
+  // instead of all claiming the same swirl.
+  const GRID = 24;                       // occupancy cell size in reference px
+  const gw = Math.ceil(refBmp.width / GRID), gh = Math.ceil(refBmp.height / GRID);
+  const occupancy = new Float32Array(gw * gh);
+  const footprint = (e, c) => {
+    const gp = c.gPart ?? g;
+    const x0 = Math.max(0, (c.refX / GRID) | 0), y0 = Math.max(0, (c.refY / GRID) | 0);
+    const x1 = Math.min(gw - 1, ((c.refX + e.w * gp) / GRID) | 0), y1 = Math.min(gh - 1, ((c.refY + e.h * gp) / GRID) | 0);
+    return { x0, y0, x1, y1 };
+  };
+  const overlapFrac = (e, c) => {
+    const f = footprint(e, c);
+    let occ = 0, cells = 0;
+    for (let y = f.y0; y <= f.y1; y++) for (let x = f.x0; x <= f.x1; x++) { occ += Math.min(1, occupancy[y * gw + x]); cells++; }
+    return cells ? occ / cells : 1;
+  };
+  const claim = (e, c) => {
+    const f = footprint(e, c);
+    for (let y = f.y0; y <= f.y1; y++) for (let x = f.x0; x <= f.x1; x++) occupancy[y * gw + x] += 0.5;
+  };
+
+  const queue = [];
+  for (const e of all) e.cands.forEach((c, i) => queue.push({ e, c, rank: i }));
+  queue.sort((a, b) => b.c.score - a.c.score);
+  const placedSet = new Map();   // regionId → {e, c}
+  let confident = 0;
+  for (const { e, c } of queue) {
+    if (placedSet.has(e.region.id)) continue;
+    if (overlapFrac(e, c) > 0.65) continue;          // territory taken — try a later candidate
+    placedSet.set(e.region.id, { e, c });
+    placeRegionAtRefMatch(e.region, c);
+    claim(e, c);
+    if (c.score > 0.45) confident++;
+  }
+  // Anything still unplaced (all candidates crowded out) → its best match anyway.
+  for (const e of all) {
+    if (placedSet.has(e.region.id) || !e.cands.length) continue;
+    placeRegionAtRefMatch(e.region, e.cands[0]);
+    placedSet.set(e.region.id, { e, c: e.cands[0] });
+  }
+
+  // Auto-name parts by their dominant palette category (skin_1, white_2, dark_3 …)
+  // so the list/previews become navigable. Never clobbers user-given names.
+  const counters = {};
+  for (const e of all) {
+    if (!/^part_\d+$/.test(e.region.name)) continue;
+    const label = RefMatch.labelRegion(mctx, e.region, e.cands[0]?.gPart ?? g);
+    if (!label) continue;
+    counters[label] = (counters[label] || 0) + 1;
+    e.region.name = `${label}_${counters[label]}`;
+  }
+
+  // Phase 3 — reconstruct the reference's stacking: overlapping parts are
+  // ordered by which one's pixels agree with the reference in the overlap.
+  toast('Auto-Assemble: inferring layer order…', 'info', 300000);
+  await frame();
+  const placements = [...placedSet.values()].map(({ e, c }) =>
+    ({ region: e.region, refX: c.refX, refY: c.refY, gPart: c.gPart ?? g, bw: e.w, bh: e.h }));
+  const layerMap = RefMatch.inferLayers(mctx, placements);
+  for (const r of regions) if (layerMap.has(r.id)) r.drawOrder = layerMap.get(r.id);
+
+  EventBus.emit('regions:changed');
+  updateContextualUI(); updateCounts();
+  toast(`Auto-Assemble placed ${placedSet.size}/${regions.length} parts (${confident} high-confidence) and layered them. Review against the ghost — drag strays, or select one and 🎯 Match Part.`, 'success', 9000);
+}
+
+function matchSelectedPart() {
+  const refBmp = ProjectState.referenceBitmap;
+  const ref = ProjectState.project.reference;
+  if (!refBmp || !ref) { toast('Load a reference image first (🖼 Reference…).', 'error'); return; }
+  const region = ProjectState.project.regions.find(r => r.id === SelectionState.regionId);
+  if (!region) { toast('Select a part first (click it, or pick it in the Parts list).', 'error'); return; }
+  const mctx = RefMatch.prepare(refBmp, ProjectState.atlasBitmap);
+  const cands = RefMatch.match(mctx, region, 1 / ref.scale, { topK: 3 });
+  if (!cands.length) { toast('Could not match this part against the reference.', 'error'); return; }
+  // Repeated clicks cycle through the candidate positions.
+  const t = region.compositeTransform;
+  let pick = 0;
+  if (t && matchSelectedPart._last?.regionId === region.id) {
+    pick = (matchSelectedPart._last.pick + 1) % cands.length;
+  }
+  matchSelectedPart._last = { regionId: region.id, pick };
+  placeRegionAtRefMatch(region, cands[pick]);
+  EventBus.emit('regions:changed');
+  toast(`"${region.name}" → match ${pick + 1}/${cands.length} (score ${(cands[pick].score * 100) | 0}%). Click again for the next candidate.`, cands[pick].score > 0.45 ? 'success' : 'info', 4000);
+}
+
 function updateActionChips() {
   actionChipsEl.innerHTML = '';
   if (!ProjectState.atlasBitmap) return;
@@ -388,14 +545,59 @@ function updateActionChips() {
       const cv = document.createElement('canvas'); cv.width = bmp.width; cv.height = bmp.height;
       cv.getContext('2d').drawImage(bmp, 0, 0);
       const img = cv.getContext('2d').getImageData(0, 0, bmp.width, bmp.height);
-      const cuts = AutoCut.cut(img, { minHeight: Math.max(40, Math.round(bmp.height * 0.06)), dilateIters: 1, trimTails: true });
+      const cuts = AutoCut.cut(img);   // AutoCut picks per-image defaults (alpha sheet vs photo)
       if (!cuts.length) { toast('Auto-Cut found nothing — try a plainer/transparent background, or draw parts by hand.', 'error'); return; }
       for (const c of cuts) cutPolygon(c.polygon, `part_${ProjectState.project.regions.length + 1}`);
       EventBus.emit('regions:changed'); updateContextualUI(); updateCounts();
-      toast(`Auto-Cut made ${cuts.length} part${cuts.length > 1 ? 's' : ''}. For separate hair/face/body, import a layered PSD.`, 'success', 5000);
+      const skipped = cuts.stats?.skipped ? ` (${cuts.stats.skipped} specks skipped)` : '';
+      toast(`Auto-Cut made ${cuts.length} part${cuts.length > 1 ? 's' : ''}${skipped}.`, 'success', 5000);
     });
     auto.title = 'Separate your character from its background automatically (one piece per disconnected shape)';
     actionChipsEl.appendChild(auto);
+  }
+
+  if (currentModeName === 'layout') {
+    const ref = ProjectState.project.reference;
+    const loadRef = chip('🖼 Reference…', ref ? '' : 'accent', () => fileReferenceInput.click());
+    loadRef.title = 'Load a picture of the assembled character to trace over (ghost overlay)';
+    actionChipsEl.appendChild(loadRef);
+
+    if (ref && ProjectState.referenceBitmap) {
+      const assemble = chip('⚡ Auto-Assemble', 'accent', autoAssembleFromReference);
+      assemble.title = 'Match every part against the reference and snap confident ones into place';
+      actionChipsEl.appendChild(assemble);
+
+      const matchOne = chip('🎯 Match Part', '', matchSelectedPart);
+      matchOne.title = 'Snap the selected part to its best match on the reference';
+      actionChipsEl.appendChild(matchOne);
+
+      const steps = [0.25, 0.5, 0.75, 0];
+      const ghost = chip(`👁 Ghost ${ref.visible && ref.opacity > 0 ? (ref.opacity * 100) | 0 : 'off'}${ref.visible && ref.opacity > 0 ? '%' : ''}`, '', () => {
+        const cur = ref.visible ? ref.opacity : 0;
+        const next = steps[(steps.findIndex(s => Math.abs(s - cur) < 0.01) + 1) % steps.length];
+        ref.opacity = next || 0.5; ref.visible = next > 0;
+        EventBus.emit('reference:changed');
+        updateActionChips();
+      });
+      ghost.title = 'Cycle the reference ghost overlay opacity';
+      actionChipsEl.appendChild(ghost);
+
+      const layer = chip('📚 Big→Back', '', () => {
+        const rs = ProjectState.project.regions;
+        const area = (r) => {
+          const p = r.polygon; if (!p || p.length < 3) return 0;
+          let mnx = 1e9, mny = 1e9, mxx = -1e9, mxy = -1e9;
+          for (const q of p) { if (q.x < mnx) mnx = q.x; if (q.x > mxx) mxx = q.x; if (q.y < mny) mny = q.y; if (q.y > mxy) mxy = q.y; }
+          return (mxx - mnx) * (mxy - mny);
+        };
+        const order = rs.slice().sort((a, b) => area(b) - area(a));
+        order.forEach((r, i) => { r.drawOrder = i; });
+        EventBus.emit('regions:changed');
+        toast('Draw order set: biggest parts to the back, smallest to the front.', 'success');
+      });
+      layer.title = 'Stack layers by size — large pieces behind, small details in front';
+      actionChipsEl.appendChild(layer);
+    }
   }
 
   if (currentModeName === 'rig') {
@@ -608,6 +810,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'Digit2') switchMode('layout');
   else if (e.code === 'Digit3') switchMode('rig');
   else if (e.code === 'Digit4') switchMode('animate');
+  else if (e.code === 'Escape') { SelectionState.selectRegion(null); SelectionState.selectBone(null); }
 });
 
 // ── Panel resizer drag ──────────────────────────────────────────────────────

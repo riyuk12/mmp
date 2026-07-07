@@ -276,16 +276,23 @@ export const AutoCut = {
 
   cut(img, opts = {}) {
     const { width: w, height: h } = img;
-    const threshold   = opts.threshold   ?? 34;
-    const openIters   = opts.openIters   ?? 0;
-    const dilateIters = opts.dilateIters ?? 2;
-    const minHeight   = opts.minHeight   ?? 90;
-    const minArea     = (opts.minAreaFrac ?? 0.004) * w * h;
-    const simplifyEps = opts.simplifyEps ?? 2;
 
     // Transparent (alpha-keyed) image → segment by ALPHA (cleaner). Else fall back to
     // background-colour segmentation (opaque sheets, e.g. a white-background sheet).
     const useAlpha = opts.useAlpha ?? this._isTransparent(img);
+
+    // Defaults are ADAPTIVE. Alpha-keyed art (part sheets, exported cutouts): every
+    // island is intentional — keep all but sub-dust, never bridge separate islands,
+    // never crop "caption tails" (they're art). Colour-keyed photos/screenshots: keep
+    // the aggressive filtering that strips captions, logos and noise.
+    const threshold   = opts.threshold   ?? 34;
+    const openIters   = opts.openIters   ?? 0;
+    const dilateIters = opts.dilateIters ?? (useAlpha ? 0 : 2);
+    const minHeight   = opts.minHeight   ?? (useAlpha ? 4 : 90);
+    const minArea     = opts.minAreaFrac != null ? opts.minAreaFrac * w * h
+                       : useAlpha ? 150 : 0.004 * w * h;
+    const trimTails   = opts.trimTails ?? !useAlpha;
+    const simplifyEps = opts.simplifyEps ?? 2;
     let mask;
     if (useAlpha) {
       mask = new Uint8Array(w * h);
@@ -317,7 +324,7 @@ export const AutoCut = {
       // thin bridge. Crop at the gap so the text is excluded — without the erosion
       // that would also sever thin character necks.
       let cropMaxY = b.maxY;
-      if (opts.trimTails !== false) {
+      if (trimTails) {
         const rc = new Int32Array(b.h);
         for (let y = b.minY; y <= b.maxY; y++) {
           let c = 0;
@@ -356,6 +363,11 @@ export const AutoCut = {
         area: b.area,
       });
     }
+    // Non-enumerable stats so callers can report coverage without a breaking return-shape change.
+    Object.defineProperty(out, 'stats', {
+      value: { totalBlobs: blobs.length, kept: out.length, skipped: blobs.length - out.length, usedAlpha: useAlpha },
+      enumerable: false,
+    });
     return out;
   },
 };

@@ -12,6 +12,7 @@ class _ProjectState {
   constructor() {
     this.project = createProject();
     this.atlasBitmap = null;   // ImageBitmap
+    this.referenceBitmap = null;   // ImageBitmap of the assembled-character reference (Pose ghost)
     this.hierarchy = new BoneHierarchy();
     this.objectHierarchy = new ObjectHierarchy();   // 4.0: group/object scene graph
     /** @type {Map<string, MeshBuffer>} regionId → MeshBuffer */
@@ -24,6 +25,44 @@ class _ProjectState {
     this.atlasBitmap = bitmap;
     this.project.atlas = { filename, width: bitmap.width, height: bitmap.height };
     EventBus.emit('atlas:changed');
+  }
+
+  // ── Assembly reference (ghost image) ───────────────────────────────────────
+
+  /**
+   * Store the assembled-character reference. Downscaled + re-encoded so it can
+   * ride inside the project JSON without blowing the localStorage quota.
+   * World placement: worldPos = (reference.x, reference.y) + refPx * reference.scale.
+   */
+  async setReference(bitmap) {
+    const MAX = 1280;
+    const s = Math.min(1, MAX / Math.max(bitmap.width, bitmap.height));
+    const cv = new OffscreenCanvas(Math.round(bitmap.width * s), Math.round(bitmap.height * s));
+    cv.getContext('2d').drawImage(bitmap, 0, 0, cv.width, cv.height);
+    const blob = await cv.convertToBlob({ type: 'image/webp', quality: 0.85 });
+    const dataUrl = await new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(blob); });
+    const img = await createImageBitmap(blob);
+    this.referenceBitmap = img;
+
+    // Default ghost placement: centered on the current parts cloud (or atlas),
+    // scaled so its height matches — user/auto-assemble adjusts from there.
+    const aw = this.project.atlas.width || img.width, ah = this.project.atlas.height || img.height;
+    const scale = (ah / img.height) || 1;
+    this.project.reference = {
+      dataUrl, width: img.width, height: img.height,
+      x: aw / 2 - (img.width * scale) / 2,
+      y: ah / 2 - (img.height * scale) / 2,
+      scale,
+      opacity: 0.5,
+      visible: true,
+    };
+    EventBus.emit('reference:changed');
+  }
+
+  clearReference() {
+    this.referenceBitmap = null;
+    this.project.reference = null;
+    EventBus.emit('reference:changed');
   }
 
   // ── Regions ────────────────────────────────────────────────────────────────
@@ -281,6 +320,14 @@ class _ProjectState {
       if (!anim.objectTracks) anim.objectTracks = [];
     }
     this.atlasBitmap = atlasBitmap;
+    // Rebuild the assembly-reference ghost bitmap (presence-gated, async — the
+    // ghost pops in when decoded; nothing else depends on it synchronously).
+    this.referenceBitmap = null;
+    if (this.project.reference?.dataUrl) {
+      fetch(this.project.reference.dataUrl).then(r => r.blob()).then(createImageBitmap)
+        .then(bmp => { this.referenceBitmap = bmp; EventBus.emit('reference:changed'); })
+        .catch(() => { /* stale/corrupt data URL — ghost simply absent */ });
+    }
     this.hierarchy.rebuild(this.project.bones);
     this.hierarchy.updateAll();
     // Capture rest pose so meshes don't deform until an animation drives them.

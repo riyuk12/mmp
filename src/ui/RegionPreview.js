@@ -26,7 +26,17 @@ export class RegionPreview {
     const bitmap = ProjectState.atlasBitmap;
     if (!bitmap) return;
 
-    for (const region of ProjectState.project.regions) {
+    // Biggest parts first — with many-part sheets the hero pieces (face, body,
+    // limbs) are what the user hunts for; tiny ornaments sink to the bottom.
+    const area = (r) => {
+      const p = r.polygon; if (!p || p.length < 3) return 0;
+      let mnx = Infinity, mny = Infinity, mxx = -Infinity, mxy = -Infinity;
+      for (const q of p) { if (q.x < mnx) mnx = q.x; if (q.x > mxx) mxx = q.x; if (q.y < mny) mny = q.y; if (q.y > mxy) mxy = q.y; }
+      return (mxx - mnx) * (mxy - mny);
+    };
+    const ordered = ProjectState.project.regions.slice().sort((a, b) => area(b) - area(a));
+
+    for (const region of ordered) {
       const wrap = document.createElement('div');
       wrap.className = 'preview-thumb';
       wrap.dataset.regionId = region.id;
